@@ -82,23 +82,20 @@ class BleImuApp extends StatefulWidget {
   State<BleImuApp> createState() => _BleImuAppState();
 }
 
-class _BleImuAppState extends State<BleImuApp> {
-  static const bool _bleDiagnosticsEnabled =
-      bool.fromEnvironment('BLE_DIAGNOSTICS');
-  final _streamDiagnostics = BleStreamDiagnostics();
-  final _rawAssembler = BleBatchAssembler(expectedKind: 1);
-  final _adcAssembler = BleBatchAssembler(expectedKind: 3);
-  final _statusAssembler = BleBatchAssembler(expectedKind: 4);
-  final _rawTimeline = SampleTimeline();
-  int _sessionId = 0;
-  int _connectionEpoch = 0;
-  Timer? _diagnosticsTimer;
-  Timer? _uiRefreshTimer;
-  Timer? _scanTimer;
-  Timer? _rawWatchdogTimer;
-  final _rawWatchdog = RawStreamWatchdog();
-  bool _rawStreamStalled = false;
-  final _deviceStatus = ValueNotifier<DeviceStatusSnapshot>((
+class _GloveStreams {
+  _GloveStreams(this.slot, this.label) : adc = AdcHistory(gloveId: slot);
+
+  final int slot;
+  final String label;
+  final rawHistory = <RawImuHistoryPoint>[];
+  final retainedAdcPoints = <AdcHistoryPoint>[];
+  final rawTimeline = SampleTimeline();
+  final rawWatchdog = RawStreamWatchdog();
+  final analysisSettings = ImuAnalysisSettings();
+  final analysisRaw =
+      StreamController<RawImuHistoryPoint?>.broadcast(sync: true);
+  final analysisAdc = StreamController<AdcHistoryPoint?>.broadcast(sync: true);
+  final status = ValueNotifier<DeviceStatusSnapshot>((
     connection: DeviceStatusConnection.disconnected,
     deviceName: null,
     telemetry: null,
@@ -110,39 +107,110 @@ class _BleImuAppState extends State<BleImuApp> {
     rawStalled: false,
   ));
 
+  AdcHistory adc;
+  int sessionId = 0;
+  RawImuSample? latestRaw;
+  DeviceStatus? latestStatus;
+  DateTime? lastSensorAt;
+
+  bool get discovered => latestStatus != null || lastSensorAt != null;
+
+  void resetRaw(int nextSessionId) {
+    sessionId = nextSessionId;
+    rawTimeline.reset();
+    latestRaw = null;
+    analysisRaw.add(null);
+  }
+
+  void resetAdc({required bool retainHistory}) {
+    analysisAdc.add(null);
+    if (retainHistory) {
+      retainedAdcPoints.addAll(adc.points);
+    } else {
+      retainedAdcPoints.clear();
+    }
+    adc = AdcHistory(gloveId: slot, maxSamples: adc.maxSamples);
+    trimRetainedAdcPoints();
+  }
+
+  void trimRetainedAdcPoints() {
+    final excess = retainedAdcPoints.length + adc.sampleCount - adc.maxSamples;
+    if (excess > 0) retainedAdcPoints.removeRange(0, excess);
+  }
+
+  void dispose() {
+    analysisRaw.close();
+    analysisAdc.close();
+    status.dispose();
+  }
+}
+
+class _BleImuAppState extends State<BleImuApp> {
+  static const bool _bleDiagnosticsEnabled =
+      bool.fromEnvironment('BLE_DIAGNOSTICS');
+  final _streamDiagnostics = BleStreamDiagnostics();
+  final _rawAssembler = BleBatchAssembler(expectedKind: 1);
+  final _adcAssembler = BleBatchAssembler(expectedKind: 3);
+  final _statusAssembler = BleBatchAssembler(expectedKind: 4);
+  final _gloves = [
+    _GloveStreams(0, 'Main glove'),
+    _GloveStreams(1, 'Second glove'),
+  ];
+  int _selectedSlot = 0;
+  _GloveStreams get _selectedGlove => _gloves[_selectedSlot];
+  _GloveStreams get _secondGlove => _gloves[1];
+  int _lastSessionId = 0;
+  int _connectionEpoch = 0;
+  Timer? _diagnosticsTimer;
+  Timer? _uiRefreshTimer;
+  Timer? _scanTimer;
+  Timer? _rawWatchdogTimer;
+  static const _unreportedPeerTimeout = Duration(seconds: 10);
+
   void _updateDeviceStatus(VoidCallback update) {
     setState(update);
     final device = _connectedDevice;
-    final connected = device != null && _linkConnected;
-    final statusEnabled = connected && _enabledStreams['status']!;
-    final rawEnabled = connected && _enabledStreams['rawImu']!;
-    final adcEnabled = connected && _enabledStreams['auxiliary']!;
-    _deviceStatus.value = (
-      connection: connected
-          ? DeviceStatusConnection.connected
-          : _connecting
-              ? DeviceStatusConnection.connecting
-              : DeviceStatusConnection.disconnected,
-      deviceName: connected ? _deviceName(device) : null,
-      telemetry: statusEnabled ? _latestStatus : null,
-      imuSampleRateHz: rawEnabled ? _latestRawSample?.measuredRateHz : null,
-      adcSampleRateHz:
-          adcEnabled ? _adcHistory.latest?.sample.measuredRateHz : null,
-      statusEnabled: statusEnabled,
-      rawEnabled: rawEnabled,
-      adcEnabled: adcEnabled,
-      rawStalled: rawEnabled && _rawStreamStalled,
-    );
+    for (final glove in _gloves) {
+      final isMain = glove.slot == 0;
+      final connected =
+          device != null && _linkConnected && (isMain || glove.discovered);
+      final statusEnabled = connected && _enabledStreams['status']!;
+      final rawEnabled = connected && _enabledStreams['rawImu']!;
+      final adcEnabled = connected && _enabledStreams['auxiliary']!;
+      glove.status.value = (
+        connection: connected
+            ? DeviceStatusConnection.connected
+            : _connecting && isMain
+                ? DeviceStatusConnection.connecting
+                : DeviceStatusConnection.disconnected,
+        deviceName: connected
+            ? isMain
+                ? _deviceName(device)
+                : '${glove.label} via ${_deviceName(device)}'
+            : null,
+        telemetry: statusEnabled ? glove.latestStatus : null,
+        imuSampleRateHz: rawEnabled ? glove.latestRaw?.measuredRateHz : null,
+        adcSampleRateHz:
+            adcEnabled ? glove.adc.latest?.sample.measuredRateHz : null,
+        statusEnabled: statusEnabled,
+        rawEnabled: rawEnabled,
+        adcEnabled: adcEnabled,
+        rawStalled: rawEnabled && glove.rawWatchdog.isStalled(DateTime.now()),
+      );
+    }
   }
 
   void _startRawWatchdog() {
-    _rawWatchdog.start(DateTime.now());
-    _rawStreamStalled = false;
+    final now = DateTime.now();
+    for (final glove in _gloves) {
+      if (glove.slot == 0 || glove.discovered) glove.rawWatchdog.start(now);
+    }
   }
 
   void _stopRawWatchdog() {
-    _rawWatchdog.stop();
-    _rawStreamStalled = false;
+    for (final glove in _gloves) {
+      glove.rawWatchdog.stop();
+    }
   }
 
   bool _uiRefreshPending = false;
@@ -180,11 +248,23 @@ class _BleImuAppState extends State<BleImuApp> {
     }
     _streamDiagnostics.recordFrame(samples);
 
-    // Validate/decode the whole frame before committing any local reading.
+    for (final glove in _gloves) {
+      _addRawSamples(glove, samples, receivedAt, deviceId);
+    }
+    _pruneRawHistory(receivedAt);
+    _scheduleUiRefresh();
+  }
+
+  void _addRawSamples(
+    _GloveStreams glove,
+    List<RawImuSample> samples,
+    DateTime receivedAt,
+    String deviceId,
+  ) {
     final accepted = <RawImuSample>[];
-    var previous = _latestRawSample;
+    var previous = glove.latestRaw;
     for (final sample in samples) {
-      if (sample.gloveId != 0) continue;
+      if (sample.gloveId != glove.slot) continue;
       if (previous != null &&
           previous.version == sample.version &&
           !sample.isNewerThan(previous)) {
@@ -195,7 +275,9 @@ class _BleImuAppState extends State<BleImuApp> {
     }
     if (accepted.isEmpty) return;
 
-    final times = _rawTimeline.mapBatch(
+    _markSensorActivity(glove, receivedAt);
+    glove.rawWatchdog.recordActivity(receivedAt);
+    final times = glove.rawTimeline.mapBatch(
       accepted.map((sample) => sample.timestampMs).toList(),
       receivedAt,
     );
@@ -206,51 +288,120 @@ class _BleImuAppState extends State<BleImuApp> {
         sampleTime: times[i],
         sample: accepted[i],
         deviceId: deviceId,
-        sessionId: _sessionId,
+        sessionId: glove.sessionId,
       ),
     );
-    _latestRawSample = accepted.last;
-    _rawHistory.addAll(points);
-    if (_recordingRawCsv) _rawRecording.addAll(points);
-    for (final point in points) {
-      _analysisSamples.add(point);
+    glove.latestRaw = accepted.last;
+    glove.rawHistory.addAll(points);
+    if (_recordingRawCsv && _rawRecordingSlot == glove.slot) {
+      _rawRecording.addAll(points);
     }
+    for (final point in points) {
+      glove.analysisRaw.add(point);
+    }
+  }
 
-    _pruneRawHistory(receivedAt);
+  void _markSensorActivity(_GloveStreams glove, DateTime at) {
+    if (glove.slot == 1 && !glove.discovered && _enabledStreams['rawImu']!) {
+      glove.rawWatchdog.start(at);
+    }
+    glove.lastSensorAt = at;
+  }
+
+  void _handleAdcValue(Uint8List value, DateTime receivedAt) {
+    final assembly = _adcAssembler.add(value, now: receivedAt);
+    final frame = assembly.frame;
+    if (assembly.invalid) {
+      _invalidAdcPacketCount++;
+    } else if (frame != null) {
+      final samples = AdcSample.decodeAll(frame);
+      if (samples == null) {
+        _invalidAdcPacketCount++;
+      } else {
+        for (final glove in _gloves) {
+          glove.adc.addSamples(samples, receivedAt: receivedAt,
+              onPoint: (point) {
+            _markSensorActivity(glove, receivedAt);
+            glove.analysisAdc.add(point);
+          });
+          glove.trimRetainedAdcPoints();
+        }
+      }
+    } else {
+      return;
+    }
+    _scheduleUiRefresh();
+  }
+
+  void _handleStatusValue(Uint8List value, DateTime receivedAt) {
+    final frame = _statusAssembler.add(value, now: receivedAt).frame;
+    if (frame == null) return;
+    final statuses = DeviceStatus.decodeAll(frame);
+    if (statuses == null) return;
+
+    // A local-only v3 snapshot following a paired snapshot reports peer loss.
+    // Sensor traffic can establish presence before the first paired snapshot.
+    if (frame[0] == 3 && frame[2] == 1 && _secondGlove.latestStatus != null) {
+      _resetSecondGlove();
+    }
+    for (final status in statuses) {
+      final glove = _gloves[status.gloveId];
+      if (glove.slot == 1) {
+        final previousUptime = glove.latestStatus?.uptimeMs;
+        if (previousUptime != null &&
+            ((status.uptimeMs - previousUptime) & 0xffffffff) >= 0x80000000) {
+          _resetSecondGlove(keepSelection: true);
+        }
+        if (!glove.discovered && _enabledStreams['rawImu']!) {
+          glove.rawWatchdog.start(receivedAt);
+        }
+      }
+      glove.latestStatus = status;
+    }
     _scheduleUiRefresh();
   }
 
   void _resetRawIngress() {
     _rawAssembler.reset();
-    _rawTimeline.reset();
     _streamDiagnostics.reset();
-    _latestRawSample = null;
-    _sessionId++;
-    _analysisSamples.add(null);
+    for (final glove in _gloves) {
+      glove.resetRaw(++_lastSessionId);
+    }
   }
 
   void _resetIngress() {
     _connectionEpoch++;
     _resetRawIngress();
-    _resetAdcIngress();
+    _resetAdcIngress(retainPeer: false);
     _statusAssembler.reset();
+    _gloves[0].latestStatus = null;
+    _gloves[0].lastSensorAt = null;
+    _clearSecondGlovePresence();
+    _secondGlove.rawHistory.clear();
   }
 
-  void _resetAdcIngress() {
+  void _resetAdcIngress({bool retainPeer = true}) {
     _adcAssembler.reset();
-    _analysisAdcSamples.add(null);
-    // AdcHistory owns its timeline. Start a fresh session using the contracted
-    // API, retaining prior points separately until the shared buffer expires.
-    _retainedAdcPoints.addAll(_adcHistory.points);
-    _adcHistory = AdcHistory(maxSamples: _adcHistory.maxSamples);
-    _trimRetainedAdcPoints();
+    for (final glove in _gloves) {
+      glove.resetAdc(retainHistory: glove.slot == 0 || retainPeer);
+    }
   }
 
-  void _trimRetainedAdcPoints() {
-    final excess = _retainedAdcPoints.length +
-        _adcHistory.points.length -
-        _adcHistory.maxSamples;
-    if (excess > 0) _retainedAdcPoints.removeRange(0, excess);
+  void _resetSecondGlove({bool keepSelection = false}) {
+    final second = _secondGlove;
+    second.resetRaw(++_lastSessionId);
+    second.resetAdc(retainHistory: false);
+    second.rawHistory.clear();
+    _streamDiagnostics.resetSlot(second.slot);
+    _clearSecondGlovePresence(keepSelection: keepSelection);
+  }
+
+  void _clearSecondGlovePresence({bool keepSelection = false}) {
+    final second = _secondGlove;
+    second.latestStatus = null;
+    second.lastSensorAt = null;
+    second.rawWatchdog.stop();
+    if (!keepSelection) _selectedSlot = 0;
   }
 
   DateTime _lastHistoryPrune = DateTime.fromMillisecondsSinceEpoch(0);
@@ -264,7 +415,9 @@ class _BleImuAppState extends State<BleImuApp> {
     _lastHistoryPrune = now;
     final cutoff = now.subtract(_rawHistoryRetention);
 
-    _rawHistory.removeWhere((point) => point.sampledAt.isBefore(cutoff));
+    for (final glove in _gloves) {
+      glove.rawHistory.removeWhere((point) => point.sampledAt.isBefore(cutoff));
+    }
   }
 
   String? _pendingDeviceId;
@@ -289,7 +442,9 @@ class _BleImuAppState extends State<BleImuApp> {
   BleDevice? _connectedDevice;
   bool _isScanning = false;
   final List<BleDevice> _scannedDevices = [];
+  final Set<String> _scanPeerIds = {};
   static const _imuNamePrefix = "XIAO-IMU-RAW";
+  static const _relayPeerNamePrefix = "$_imuNamePrefix-S-";
   static const _imuServices = [
     BleUuids.deviceStatusService,
     BleUuids.imuService,
@@ -303,24 +458,29 @@ class _BleImuAppState extends State<BleImuApp> {
         _imuServices.any(device.serviceData.containsKey);
   }
 
+  bool _isRelayPeerAdvertisement(BleDevice device) {
+    if (kIsWeb) return false;
+    final id = _deviceSettingsKey(device.deviceId);
+    final name = device.name?.trim().toUpperCase();
+    if (name == null || name.isEmpty) return _scanPeerIds.contains(id);
+    if (name.startsWith(_relayPeerNamePrefix)) {
+      _scanPeerIds.add(id);
+      return true;
+    }
+    _scanPeerIds.remove(id);
+    return false;
+  }
+
   bool _connecting = false;
   String? _connectionError;
 
   final Map<String, bool> _enabledStreams = {
     "rawImu": true,
-    "auxiliary": false,
+    "auxiliary": true,
     "status": true,
   };
 
-  final List<RawImuHistoryPoint> _rawHistory = [];
-  final _analysisSettings = ImuAnalysisSettings();
-  final StreamController<RawImuHistoryPoint?> _analysisSamples =
-      StreamController<RawImuHistoryPoint?>.broadcast(sync: true);
-  final _analysisAdcSamples =
-      StreamController<AdcHistoryPoint?>.broadcast(sync: true);
   Duration _rawHistoryRetention = const Duration(minutes: 10);
-  AdcHistory _adcHistory = AdcHistory();
-  final List<AdcHistoryPoint> _retainedAdcPoints = [];
   int _invalidAdcPacketCount = 0;
   late final ControlPanelController _controlPanelController;
   final Map<String, int> _confirmedAdcRates = {};
@@ -333,11 +493,10 @@ class _BleImuAppState extends State<BleImuApp> {
   bool _recordingRawCsv = false;
   Duration _rawRecordingPeriod = const Duration(seconds: 10);
   DateTime? _rawRecordingStartedAt;
+  int _rawRecordingSlot = 0;
   Timer? _rawRecordingTimer;
   final List<RawImuHistoryPoint> _rawRecording = [];
 
-  RawImuSample? _latestRawSample;
-  DeviceStatus? _latestStatus;
   int _invalidRawPacketCount = 0;
 
   final List<String> _commandHistory = [];
@@ -346,9 +505,16 @@ class _BleImuAppState extends State<BleImuApp> {
   void initState() {
     super.initState();
     _rawWatchdogTimer = Timer.periodic(const Duration(seconds: 1), (_) {
-      final stalled = _rawWatchdog.isStalled(DateTime.now());
-      if (mounted && stalled != _rawStreamStalled) {
-        _updateDeviceStatus(() => _rawStreamStalled = stalled);
+      if (!mounted || _connectedDevice == null) return;
+      final now = DateTime.now();
+      final peerActivity = _secondGlove.lastSensorAt;
+      if (_secondGlove.latestStatus == null &&
+          peerActivity != null &&
+          now.difference(peerActivity) >= _unreportedPeerTimeout) {
+        _updateDeviceStatus(_resetSecondGlove);
+      } else if (_gloves.any((glove) =>
+          glove.rawWatchdog.isStalled(now) != glove.status.value.rawStalled)) {
+        _updateDeviceStatus(() {});
       }
     });
     _controlPanelController = ControlPanelController();
@@ -373,6 +539,10 @@ class _BleImuAppState extends State<BleImuApp> {
       final index = _scannedDevices.indexWhere(
         (result) => _sameDevice(result.deviceId, device.deviceId),
       );
+      if (_isRelayPeerAdvertisement(device)) {
+        if (index >= 0) setState(() => _scannedDevices.removeAt(index));
+        return;
+      }
       if (index < 0) {
         if (!kIsWeb && !_isImuSensor(device)) return;
         setState(() => _scannedDevices.add(device));
@@ -405,33 +575,13 @@ class _BleImuAppState extends State<BleImuApp> {
 
       if (characteristic == BleUuids.rawImuChar.toLowerCase() &&
           _enabledStreams["rawImu"] == true) {
-        _rawWatchdog.recordActivity(now);
         _handleRawValue(data.value, now, data.deviceId);
       } else if (characteristic == BleUuids.auxiliaryChar.toLowerCase() &&
           _enabledStreams["auxiliary"] == true) {
-        final assembly = _adcAssembler.add(data.value, now: now);
-        if (assembly.invalid) {
-          _invalidAdcPacketCount++;
-        } else if (assembly.frame != null) {
-          if (!_adcHistory.addPacket(assembly.frame!,
-              receivedAt: now, onPoint: _analysisAdcSamples.add)) {
-            _invalidAdcPacketCount++;
-          }
-          _trimRetainedAdcPoints();
-        } else {
-          return;
-        }
-        _scheduleUiRefresh();
+        _handleAdcValue(data.value, now);
       } else if (characteristic == BleUuids.statusChar.toLowerCase() &&
           _enabledStreams["status"] == true) {
-        final assembly = _statusAssembler.add(data.value, now: now);
-        final frame = assembly.frame;
-        if (frame == null) return;
-        final status = DeviceStatus.decode(frame);
-        if (status != null) {
-          _latestStatus = status;
-          _scheduleUiRefresh();
-        }
+        _handleStatusValue(data.value, now);
       }
     }
 
@@ -468,8 +618,6 @@ class _BleImuAppState extends State<BleImuApp> {
         _rawRecordingTimer?.cancel();
         _updateDeviceStatus(() {
           _connectedDevice = null;
-          _latestRawSample = null;
-          _latestStatus = null;
           _recordingRawCsv = false;
           if (_pendingDeviceId == null) _connecting = false;
           _connectionError = _disconnecting
@@ -485,6 +633,7 @@ class _BleImuAppState extends State<BleImuApp> {
     _scanTimer?.cancel();
     setState(() {
       _scannedDevices.clear();
+      _scanPeerIds.clear();
       _isScanning = true;
       _connectionError = null;
     });
@@ -560,7 +709,6 @@ class _BleImuAppState extends State<BleImuApp> {
     if (!mounted) return;
     _pendingDeviceId = deviceId;
     _resetIngress();
-    _latestStatus = null;
     _invalidAdcPacketCount = 0;
     _linkConnected = false;
     _connectionLostDuringSetup = false;
@@ -824,10 +972,13 @@ class _BleImuAppState extends State<BleImuApp> {
 
       _updateDeviceStatus(() {
         if (enabled && key == "rawImu") _startRawWatchdog();
-        if (!enabled && key == "rawImu") {
-          _latestRawSample = null;
-        } else if (!enabled && key == "status") {
-          _latestStatus = null;
+        if (!enabled && key == "status") {
+          for (final glove in _gloves) {
+            glove.latestStatus = null;
+          }
+          if (!_secondGlove.discovered) {
+            _clearSecondGlovePresence();
+          }
         }
       });
     } catch (error) {
@@ -871,8 +1022,6 @@ class _BleImuAppState extends State<BleImuApp> {
         _linkConnected = false;
         _resetIngress();
         _subscriptionGate.reset();
-        _latestRawSample = null;
-        _latestStatus = null;
         _recordingRawCsv = false;
       });
     } catch (error) {
@@ -898,14 +1047,14 @@ class _BleImuAppState extends State<BleImuApp> {
     _uiRefreshTimer?.cancel();
     _bleDataSubscription?.cancel();
     _bleDataController.close();
-    _analysisSamples.close();
-    _analysisAdcSamples.close();
+    for (final glove in _gloves) {
+      glove.dispose();
+    }
 
     UniversalBle.onScanResult = null;
     UniversalBle.onValueChange = null;
     UniversalBle.onConnectionChange = null;
     _controlPanelController.dispose();
-    _deviceStatus.dispose();
 
     final deviceId = _connectedDevice?.deviceId ?? _pendingDeviceId;
     if (deviceId != null && !_disconnecting) {
@@ -969,13 +1118,15 @@ class _BleImuAppState extends State<BleImuApp> {
   @override
   Widget build(BuildContext context) {
     final device = _connectedDevice;
+    final glove = _selectedGlove;
+    final gloveLabel = _secondGlove.discovered ? glove.label : null;
     final textScaler = MediaQuery.textScalerOf(context);
     return Scaffold(
       appBar: AppBar(
         title: const Text(BleImuMonitor.title),
         bottom: device != null || _connecting
             ? DeviceStatusTopBar(
-                listenable: _deviceStatus, textScaler: textScaler)
+                listenable: glove.status, textScaler: textScaler)
             : null,
         actions: [
           if (device == null)
@@ -998,10 +1149,13 @@ class _BleImuAppState extends State<BleImuApp> {
               onPressed: () => Navigator.of(context).push(
                 MaterialPageRoute<void>(
                   builder: (_) => ImuAnalysisPage(
-                    samples: _analysisSamples.stream,
-                    adcSamples: _analysisAdcSamples.stream,
-                    settings: _analysisSettings,
-                    deviceStatus: _deviceStatus,
+                    samples: glove.analysisRaw.stream,
+                    adcSamples: glove.analysisAdc.stream,
+                    settings: glove.analysisSettings,
+                    deviceStatus: glove.status,
+                    gloveLabel: gloveLabel,
+                    gloveSlot: glove.slot,
+                    deviceId: device.deviceId,
                   ),
                 ),
               ),
@@ -1087,14 +1241,35 @@ class _BleImuAppState extends State<BleImuApp> {
   }
 
   Widget _buildDashboard() {
+    final bothGloves = _secondGlove.discovered;
     return _PageContent(
       key: const ValueKey('dashboard'),
       children: [
-        if (_rawStreamStalled)
+        if (bothGloves)
+          _SectionCard(children: [
+            const _SectionHeading('Glove'),
+            Wrap(
+              spacing: 8,
+              runSpacing: 4,
+              children: [
+                for (final glove in _gloves)
+                  ChoiceChip(
+                    label: Text(glove.label),
+                    selected: _selectedSlot == glove.slot,
+                    onSelected: (selected) {
+                      if (selected) setState(() => _selectedSlot = glove.slot);
+                    },
+                  ),
+              ],
+            ),
+          ]),
+        if (_selectedGlove.status.value.rawStalled)
           _StatusNotice(
             _subscriptionGate.isUncertain("rawImu")
                 ? "Raw notifications have stopped. The subscription state is uncertain after a timeout; disconnect and reconnect to retry."
-                : "Raw notifications have stopped. The device may be disconnected; disconnect and reconnect to retry.",
+                : _selectedSlot == 1
+                    ? "Raw notifications have stopped for the second glove."
+                    : "Raw notifications have stopped. The device may be disconnected; disconnect and reconnect to retry.",
           ),
         if (_connectionError case final error?) _StatusNotice(error),
         _buildRawReadings(),
@@ -1105,13 +1280,14 @@ class _BleImuAppState extends State<BleImuApp> {
           onSendCommand: _sendCommand,
           commandHistory: _commandHistory,
           controller: _controlPanelController,
+          mainGloveOnly: bothGloves,
         ),
       ],
     );
   }
 
   Widget _buildRawReadings() {
-    final raw = _latestRawSample;
+    final raw = _selectedGlove.latestRaw;
     final colors = Theme.of(context).colorScheme;
     return _SectionCard(children: [
       const _SectionHeading("Raw ICM-20948 Data"),
@@ -1124,8 +1300,8 @@ class _BleImuAppState extends State<BleImuApp> {
           runSpacing: 6,
           children: [
             Chip(label: Text("Raw v${raw.version}")),
-            Chip(label: Text("Sequence ${raw.sequence}")),
-            Chip(label: Text("${raw.timestampMs} ms")),
+            _rawCounterChip("Sequence ${raw.sequence}", "Sequence 0000000000"),
+            _rawCounterChip("${raw.timestampMs} ms", "0000000000 ms"),
             if (raw.flags.dmpActive)
               const Chip(
                 avatar: Icon(Icons.sync, size: 16),
@@ -1227,12 +1403,38 @@ class _BleImuAppState extends State<BleImuApp> {
     ]);
   }
 
+  Widget _rawCounterChip(String text, String widestLabel) {
+    final style = Theme.of(context).textTheme.labelLarge?.copyWith(
+      fontFeatures: const [FontFeature.tabularFigures()],
+    );
+    final sizer = TextPainter(
+      text: TextSpan(text: widestLabel, style: style),
+      textDirection: Directionality.of(context),
+      textScaler: MediaQuery.textScalerOf(context),
+    )..layout();
+    final size = sizer.size;
+    sizer.dispose();
+    return Chip(
+      label: SizedBox(
+        width: size.width.ceilToDouble(),
+        height: size.height.ceilToDouble(),
+        child: FittedBox(
+          fit: BoxFit.scaleDown,
+          alignment: AlignmentDirectional.centerStart,
+          child: Text(text, style: style),
+        ),
+      ),
+    );
+  }
+
   Widget _buildSubscriptions() {
     return _SectionCard(children: [
       const _SectionHeading("BLE subscriptions"),
       const SizedBox(height: 4),
       const Text(
           "Disable unused streams to reduce Bluetooth traffic and power use."),
+      if (_secondGlove.discovered)
+        const Text('These subscriptions apply to both gloves.'),
       SwitchListTile(
         contentPadding: EdgeInsets.zero,
         title: const Text("IMU raw"),
@@ -1265,6 +1467,7 @@ class _BleImuAppState extends State<BleImuApp> {
 
   Widget _buildRawVisualization() {
     final axisColors = RawImuChart.axisColors(Theme.of(context).brightness);
+    final history = _selectedGlove.rawHistory;
     return _SectionCard(children: [
       const _SectionHeading("Raw data visualization"),
       const SizedBox(height: 8),
@@ -1355,15 +1558,21 @@ class _BleImuAppState extends State<BleImuApp> {
         if (_selectedRawSensors.contains(sensor)) ...[
           Text(sensor.chartLabel),
           RawImuChart(
-            history: _rawHistory,
+            history: history,
             sensor: sensor,
             visiblePeriod: _rawChartPeriod,
           ),
         ],
-      OutlinedButton.icon(
-        onPressed: _rawHistory.isEmpty ? null : _saveRawBufferCsv,
-        icon: const Icon(Icons.download),
-        label: Text("Save buffer CSV (${_rawHistory.length} samples)"),
+      SizedBox(
+        width: double.infinity,
+        child: OutlinedButton.icon(
+          onPressed: history.isEmpty ? null : _saveRawBufferCsv,
+          icon: const Icon(Icons.download),
+          label: FittedBox(
+            fit: BoxFit.scaleDown,
+            child: Text("Save buffer CSV (${history.length} samples)"),
+          ),
+        ),
       ),
       const Divider(),
       const Text(
@@ -1439,13 +1648,17 @@ class _BleImuAppState extends State<BleImuApp> {
         ),
         const SizedBox(height: 4),
         Text(
-          "Recording ${_rawRecording.length} samples...",
+          (_secondGlove.discovered || _rawRecordingSlot == 1)
+              ? "Recording ${_gloves[_rawRecordingSlot].label.toLowerCase()} · "
+                  "${_rawRecording.length} samples..."
+              : "Recording ${_rawRecording.length} samples...",
         ),
       ],
     ]);
   }
 
   Widget _buildAdcHistory() {
+    final glove = _selectedGlove;
     return _SectionCard(children: [
       if (!_enabledStreams["auxiliary"]!)
         const Text("Enable Auxiliary sensor above to receive ADC data."),
@@ -1455,7 +1668,7 @@ class _BleImuAppState extends State<BleImuApp> {
         children: [
           _LabeledDropdown(
             label: "ADC history buffer",
-            value: _adcHistory.maxSamples,
+            value: glove.adc.maxSamples,
             items: const [
               DropdownMenuItem(value: 1000, child: Text("1,000 samples")),
               DropdownMenuItem(value: 6000, child: Text("6,000 samples")),
@@ -1465,15 +1678,15 @@ class _BleImuAppState extends State<BleImuApp> {
             onChanged: (value) {
               if (value == null) return;
               setState(() {
-                _adcHistory.maxSamples = value;
-                _trimRetainedAdcPoints();
+                glove.adc.maxSamples = value;
+                glove.trimRetainedAdcPoints();
               });
             },
           ),
         ],
       ),
       AdcChart(
-        history: [..._retainedAdcPoints, ..._adcHistory.points],
+        history: [...glove.retainedAdcPoints, ...glove.adc.points],
         visiblePeriod: _rawChartPeriod,
       ),
       if (_invalidAdcPacketCount > 0)
@@ -1489,6 +1702,7 @@ class _BleImuAppState extends State<BleImuApp> {
     setState(() {
       _recordingRawCsv = true;
       _rawRecordingStartedAt = DateTime.now();
+      _rawRecordingSlot = _selectedSlot;
       _rawRecording.clear();
     });
 
@@ -1519,7 +1733,7 @@ class _BleImuAppState extends State<BleImuApp> {
   Future<void> _saveRawBufferCsv() async {
     _pruneRawHistory(DateTime.now(), force: true);
     if (mounted) setState(() {});
-    final samples = List<RawImuHistoryPoint>.from(_rawHistory);
+    final samples = List<RawImuHistoryPoint>.from(_selectedGlove.rawHistory);
     if (samples.isEmpty) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(

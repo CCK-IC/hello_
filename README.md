@@ -1,7 +1,7 @@
 # BLE IMU Monitor
 
-BLE IMU Monitor is a Flutter app for streaming motion data from one compatible
-`XIAO-IMU-RAW` sensor at a time. It plots raw IMU and auxiliary ADC readings,
+BLE IMU Monitor is a Flutter app for streaming motion data from a compatible
+`XIAO-IMU-RAW` sensor or a pair of relay-enabled gloves. It plots raw IMU and auxiliary ADC readings,
 estimates dominant frequencies in two configurable bands, and exports raw IMU
 samples or frequency estimates to CSV.
 
@@ -27,6 +27,13 @@ App **1.2.1+6** improves percussion readout consistency, defaults to angular
 velocity, and keeps analysis settings across visits to the dashboard.
 
 App **1.2.2+7** puts live device status in the dashboard and analysis top bars.
+
+App **1.2.3+8** adds a live glove ADC heat map and keeps live readout sizes
+steady as values change.
+
+App **2.0.0+9** receives both gloves through one firmware 2.0.0 Host
+connection. The dashboard glove picker selects the glove for live plots and
+analysis. Each glove retains its own samples, status and device clock.
 
 ## Run the app
 
@@ -67,6 +74,12 @@ Use a physical device for mobile BLE testing. For web deployment, run
 3. Select **Connect** on the sensor card. Once setup finishes, the dashboard
    opens and starts receiving raw IMU data. Use the disconnect button in the app
    bar when finished.
+
+For a pair, power both gloves and connect to `XIAO-IMU-RAW-H-xxxx`. The Host
+connects to its configured `XIAO-IMU-RAW-S-xxxx` Slave automatically. Use the
+dashboard glove picker when the relay starts sending the second stream. The
+dashboard control commands apply to the Host. Configure the Slave IMU and ADC
+rates in the Host firmware settings.
 
 If the sensor does not appear, move it closer, check that it is advertising,
 disconnect it from any other client, and scan again. If a subscription times out
@@ -117,6 +130,14 @@ screen-reader labels.
 Applied choices are kept when you return to the dashboard and reopen analysis
 during the same app session.
 
+The **ADC glove heat map** sits beside the frequency estimates on wide screens
+and between the primary and fused estimates on narrow screens. Channels 1–5
+mark the fingertips from thumb to little finger. Channel 6 spans the upper
+palm, and channels 7 and 8 mark
+the lower palm on the little-finger and thumb sides. Each channel shows its
+raw ADC count. The fixed logarithmic color scale spans 0–4095 counts, the
+12-bit ADC range. Inactive channels and unavailable readings appear neutral.
+
 **IMU percussion** uses the motion spectrum. With **Acceleration** selected,
 repeated motion can confirm a weak spectral peak. After a short sample gap,
 percussion can resume with as little as two seconds of fresh continuous data
@@ -147,11 +168,12 @@ assessment.
 | Raw IMU samples | In **Raw data visualization**, choose a **Recording duration** and select **Record CSV**. The app saves when the timer ends. | **Save buffer CSV** exports the raw history retained by the IMU buffer setting. |
 | Frequency estimates | In **IMU frequency analysis**, choose a **Recording duration** and select **Record CSV**. The app saves when the timer ends, or when you select **Stop and save**. | **Save buffer CSV** exports the estimates retained by the frequency history setting. |
 
-Raw IMU CSV contains one row per accepted local sample, including every entry
-in a v3 batch, with device timestamp, sequence, flags, sensor counts, and scaled
+Raw IMU CSV contains one row per accepted sample of the selected glove,
+including every entry in a v3 batch, with device timestamp, sequence, flags, sensor counts, and scaled
 accelerometer and gyroscope values. Fields absent from compact packets are
 blank. Existing columns are preserved; appended columns are `device_id`,
-`session_id`, `glove_slot` (0 for the local glove), and `sample_iso8601`.
+`session_id`, `glove_slot` (0 for the main glove, 1 for the second glove), and
+`sample_iso8601`. Frequency CSV includes `device_id` and `glove_slot`.
 Device/session IDs distinguish retained samples across connections.
 
 `received_iso8601` is the actual callback arrival time (`elapsed_ms` is also

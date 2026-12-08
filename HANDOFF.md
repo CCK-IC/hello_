@@ -1,10 +1,36 @@
 # BLE project handoff
 
-Last updated: 2026-11-26. Update this file after each meaningful test or change,
+Last updated: 2026-12-08. Update this file after each meaningful test or change,
 including the result, relevant commit, and remaining work. Share the updated
 file through the repository's normal Git workflow so other checkouts receive it.
 
 The app and sensor firmware are separate repositories. Mac and Windows also use separate checkouts: verify each checkout's repository, branch, commits, and local changes before transferring work. A commit in one checkout does not automatically update another.
+
+## Dual-glove relay, app 2.0.0+9
+
+- Connect to the firmware 2.0.0 Host (`XIAO-IMU-RAW-H-xxxx`). Firmware relays
+  the configured Slave's existing sensor data over the same connection.
+- The dashboard and analysis keep each glove's history, sample sequence and
+  status separate. CSV can identify the source glove slot. The app's control
+  commands apply to the Host. [Protocol v3](docs/BATCH_PROTOCOL_V3.md)
+- Verified with 171 Flutter tests, three focused Chrome tests, static analysis,
+  and a web release build. A separate macOS BLE client verified both IMU and
+  AUX streams plus paired status on two ESP32-S3 gloves, with dummy sensors on
+  the Slave. The Flutter UI was exercised with simulated relay packets.
+
+## Glove heat map and stable readouts, 2026-12-03
+
+- App **1.2.3+8** on `codex/v1.2.3` maps the eight logical ADC channels to the
+  supplied glove diagram. The analysis view coalesces map updates at 50 ms and
+  clears expired data using the existing analysis freshness check. Frequency
+  analysis keeps its one-second cadence.
+- The map uses a fixed logarithmic 0–4095 color scale with a midpoint at 63
+  counts and shows exact raw counts. Analysis cards reserve space for a value
+  and its availability message. Battery, raw counters, and export counts keep
+  stable widths.
+- Verified the desktop and phone layouts with sample data. The patch passed
+  168 Flutter tests, 20 focused Chrome tests, static analysis, and the web
+  release build.
 
 ## Shared device status bar, 2026-11-26
 

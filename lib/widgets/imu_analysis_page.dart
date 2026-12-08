@@ -12,6 +12,7 @@ import '../models/frequency_history.dart';
 import '../models/frequency_recording_csv.dart';
 import '../models/imu_frequency_analysis.dart';
 import '../models/raw_imu_history.dart';
+import 'adc_glove_heat_map.dart';
 import 'device_status_top_bar.dart';
 import 'frequency_history_chart.dart';
 
@@ -41,6 +42,9 @@ class ImuAnalysisPage extends StatefulWidget {
     this.adcSamples,
     this.settings,
     this.deviceStatus,
+    this.gloveLabel,
+    this.gloveSlot,
+    this.deviceId,
     this.clock,
     this.saveCsv,
   });
@@ -51,6 +55,9 @@ class ImuAnalysisPage extends StatefulWidget {
   /// Pass the same instance when opening a new route to retain its settings.
   final ImuAnalysisSettings? settings;
   final ValueListenable<DeviceStatusSnapshot>? deviceStatus;
+  final String? gloveLabel;
+  final int? gloveSlot;
+  final String? deviceId;
 
   /// Optional clock for deterministic tests.
   final DateTime Function()? clock;
@@ -70,6 +77,8 @@ class _ImuAnalysisPageState extends State<ImuAnalysisPage> {
 
   final _points = <RawImuHistoryPoint>[];
   final _adcPoints = ListQueue<AdcHistoryPoint>();
+  final _heatMapSample = ValueNotifier<AdcSample?>(null);
+  Timer? _heatMapTimer;
   late final _settings = widget.settings ?? ImuAnalysisSettings();
   late final _frequencyHistory =
       FrequencyHistory(retention: _settings._historyRetention);
@@ -82,7 +91,8 @@ class _ImuAnalysisPageState extends State<ImuAnalysisPage> {
   AdcHistoryPoint? _lastLoggedAdc;
   bool _adcSeen = false;
   int? get _adcHighThreshold =>
-      _settings._adcHighThresholds[_settings._adcChannel];
+      _settings._adcHighThresholds[_settings._adcChannel] ??
+      50; //default threshold
   int _adcEpoch = 0;
   bool _gapLogged = false;
   late final _lowerMin =
@@ -144,6 +154,16 @@ class _ImuAnalysisPageState extends State<ImuAnalysisPage> {
           _adcPoints.first.receivedAt.isBefore(cutoff)) {
         _adcPoints.removeFirst();
       }
+      // Keep the map responsive to taps without rerunning frequency analysis
+      // or rebuilding the rest of the page for each row of a BLE batch.
+      _heatMapTimer ??= Timer(const Duration(milliseconds: 50), () {
+        _heatMapTimer = null;
+        if (mounted &&
+            _adcPoints.isNotEmpty &&
+            _fresh(_lastAdcArrival, _now())) {
+          _heatMapSample.value = _adcPoints.last.sample;
+        }
+      });
     }, onDone: _adcEnded, onError: (Object _) => _adcEnded());
   }
 
@@ -152,6 +172,9 @@ class _ImuAnalysisPageState extends State<ImuAnalysisPage> {
   }
 
   void _clearAdc() {
+    _heatMapTimer?.cancel();
+    _heatMapTimer = null;
+    _heatMapSample.value = null;
     _adcPoints.clear();
     _lastAdcArrival = null;
     _adcAnalysis = null;
@@ -217,6 +240,7 @@ class _ImuAnalysisPageState extends State<ImuAnalysisPage> {
     if (!imuFresh) _points.clear();
     if (!adcFresh && _adcPoints.isNotEmpty) {
       _adcPoints.clear();
+      _heatMapSample.value = null;
       _adcEpoch++;
     }
     final latestImu = imuFresh && _points.isNotEmpty ? _points.last : null;
@@ -387,7 +411,12 @@ class _ImuAnalysisPageState extends State<ImuAnalysisPage> {
       DateTime startedAt, String prefix) async {
     if (_saving) return;
     setState(() => _saving = true);
-    final csv = frequencyRecordingCsv(points, startedAt: startedAt);
+    final csv = frequencyRecordingCsv(
+      points,
+      startedAt: startedAt,
+      gloveSlot: widget.gloveSlot,
+      deviceId: widget.deviceId,
+    );
     try {
       final save = widget.saveCsv;
       if (save != null) {
@@ -470,9 +499,11 @@ class _ImuAnalysisPageState extends State<ImuAnalysisPage> {
   @override
   void dispose() {
     _timer?.cancel();
+    _heatMapTimer?.cancel();
     _recordingTimer?.cancel();
     _subscription?.cancel();
     _adcSubscription?.cancel();
+    _heatMapSample.dispose();
     _lowerMin.dispose();
     _lowerMax.dispose();
     _upperMin.dispose();
@@ -504,23 +535,33 @@ class _ImuAnalysisPageState extends State<ImuAnalysisPage> {
       (_, _, _, null) => 'Collecting samples for analysis…',
       (_, _, _, final result?) => result.error ?? 'Receiving raw IMU data.',
     };
+    final theme = Theme.of(context).textTheme;
+    final rate = analysis?.sampleRateHz?.toStringAsFixed(1);
+    final nyquist = analysis?.nyquistHz?.toStringAsFixed(1);
+    final window = analysis == null
+        ? '—'
+        : '${(analysis.duration.inMilliseconds / 1000).toStringAsFixed(1)} s · ${analysis.sampleCount} samples';
+    final largeText = MediaQuery.textScalerOf(context).scale(14) >= 21;
     return _AnalysisSection(
       title: 'Live signal',
       children: [
         Semantics(
           container: true,
           liveRegion: true,
-          child: Text(status, style: Theme.of(context).textTheme.titleSmall),
+          child: Tooltip(
+            message: status,
+            excludeFromSemantics: true,
+            child: _ReadoutLine(status,
+                style: theme.titleSmall!, lines: largeText ? 3 : 2),
+          ),
         ),
-        if (analysis != null) ...[
-          if (analysis.sampleRateHz != null)
-            Text(
-                'Observed sample rate: ${analysis.sampleRateHz!.toStringAsFixed(1)} Hz'),
-          if (analysis.nyquistHz != null)
-            Text('Nyquist limit: ${analysis.nyquistHz!.toStringAsFixed(1)} Hz'),
-          Text(
-              'Window: ${(analysis.duration.inMilliseconds / 1000).toStringAsFixed(1)} s · ${analysis.sampleCount} samples'),
-        ],
+        for (final value in [
+          'Observed sample rate: ${rate == null ? '—' : '$rate Hz'}',
+          'Nyquist limit: ${nyquist == null ? '—' : '$nyquist Hz'}',
+          'Window: $window',
+        ])
+          _ReadoutLine(value,
+              style: theme.bodyMedium!, lines: largeText ? 2 : 1),
         const SizedBox(height: 8),
         const Text(
             'The Nyquist limit is only an upper bound. Motion above it can alias into lower frequencies unless filtered before sampling.'),
@@ -533,62 +574,106 @@ class _ImuAnalysisPageState extends State<ImuAnalysisPage> {
     final showAdc = widget.adcSamples != null;
     final adc = adcFresh ? _adcAnalysis : null;
     final fused = adcFresh ? _fusedAnalysis : null;
+    final primaryReadouts = _ControlGrid(
+      minWidth: showAdc ? 188 : 254,
+      maxColumns: showAdc ? 3 : 2,
+      children: [
+        for (var i = 0; i < _settings._bands.length; i++)
+          _frequencyResult(
+            i == 0 ? FrequencySeries.percussion : FrequencySeries.vibration,
+            analysis,
+            key: 'frequency-result-$i',
+          ),
+        if (showAdc)
+          _frequencyResult(FrequencySeries.adcPercussion, adc,
+              waiting: 'Waiting for ADC samples.'),
+      ],
+    );
+    final fusedReadouts = showAdc
+        ? Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Semantics(
+                header: true,
+                child: Text('Fused ADC + IMU',
+                    style: Theme.of(context).textTheme.titleMedium),
+              ),
+              const SizedBox(height: 8),
+              SizedBox(width: 230, child: _adcChannelSelect()),
+              if (!adcFresh) ...[
+                const SizedBox(height: 8),
+                const Text(
+                    'Enable Auxiliary sensor in BLE subscriptions to receive ADC data.'),
+              ],
+              const SizedBox(height: 12),
+              _ControlGrid(
+                minWidth: 254,
+                maxColumns: 2,
+                children: [
+                  for (final series in [
+                    FrequencySeries.fusedPercussion,
+                    FrequencySeries.fusedVibration
+                  ])
+                    _frequencyResult(series, fused,
+                        waiting: 'Waiting for both ADC and IMU samples.'),
+                ],
+              ),
+              const SizedBox(height: 8),
+              OutlinedButton(
+                onPressed: _selectVibrationGate,
+                child: Text(_adcHighThreshold == null
+                    ? 'Vibration gate: Automatic'
+                    : 'Vibration gate: ≥ $_adcHighThreshold counts'),
+              ),
+            ],
+          )
+        : const SizedBox.shrink();
     return _AnalysisSection(
       title: 'Frequency estimates',
       children: [
         const Text(
             'A peak may reflect noise or a harmonic, rather than the movement frequency. Weak real signals may be suppressed. Verify against a reference measurement.'),
         const SizedBox(height: 12),
-        _ControlGrid(
-          minWidth: 254,
-          maxColumns: showAdc ? 3 : 2,
-          children: [
-            for (var i = 0; i < _settings._bands.length; i++)
-              _frequencyResult(
-                i == 0 ? FrequencySeries.percussion : FrequencySeries.vibration,
-                analysis,
-                key: 'frequency-result-$i',
-              ),
-            if (showAdc)
-              _frequencyResult(FrequencySeries.adcPercussion, adc,
-                  waiting: 'Waiting for ADC samples.'),
-          ],
-        ),
-        if (showAdc) ...[
-          const SizedBox(height: 16),
-          Semantics(
-            header: true,
-            child: Text('Fused ADC + IMU',
-                style: Theme.of(context).textTheme.titleMedium),
-          ),
-          const SizedBox(height: 8),
-          SizedBox(width: 230, child: _adcChannelSelect()),
-          if (!adcFresh) ...[
-            const SizedBox(height: 8),
-            const Text(
-                'Enable Auxiliary sensor in BLE subscriptions to receive ADC data.'),
-          ],
-          const SizedBox(height: 12),
-          _ControlGrid(
-            minWidth: 254,
-            maxColumns: 2,
-            children: [
-              for (final series in [
-                FrequencySeries.fusedPercussion,
-                FrequencySeries.fusedVibration
-              ])
-                _frequencyResult(series, fused,
-                    waiting: 'Waiting for both ADC and IMU samples.'),
-            ],
-          ),
-          const SizedBox(height: 8),
-          OutlinedButton(
-            onPressed: _selectVibrationGate,
-            child: Text(_adcHighThreshold == null
-                ? 'Vibration gate: Automatic'
-                : 'Vibration gate: ≥ $_adcHighThreshold counts'),
-          ),
-        ],
+        if (!showAdc)
+          primaryReadouts
+        else
+          LayoutBuilder(builder: (context, constraints) {
+            const gap = 16.0;
+            final scale = MediaQuery.textScalerOf(context).scale(14) / 14;
+            final heatMap = ValueListenableBuilder<AdcSample?>(
+              valueListenable: _heatMapSample,
+              builder: (_, sample, __) => AdcGloveHeatMap(sample: sample),
+            );
+            if (constraints.maxWidth >= 720 * scale + gap) {
+              return Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        primaryReadouts,
+                        const SizedBox(height: gap),
+                        fusedReadouts,
+                      ],
+                    ),
+                  ),
+                  const SizedBox(width: gap),
+                  SizedBox(width: constraints.maxWidth * 0.34, child: heatMap),
+                ],
+              );
+            }
+            return Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                primaryReadouts,
+                const SizedBox(height: gap),
+                heatMap,
+                const SizedBox(height: gap),
+                fusedReadouts,
+              ],
+            );
+          }),
       ],
     );
   }
@@ -689,6 +774,23 @@ class _ImuAnalysisPageState extends State<ImuAnalysisPage> {
         : null;
     final band = result?.band ?? _settings._bands[index];
     final peak = result?.peakHz;
+    final scaler = MediaQuery.textScalerOf(context);
+    final largeText = scaler.scale(14) >= 21;
+    final labelStyle = theme.textTheme.titleSmall!;
+    final detailStyle = theme.textTheme.bodySmall!;
+    final peakStyle = theme.textTheme.headlineMedium!.copyWith(
+      fontWeight: FontWeight.bold,
+      fontFeatures: const [FontFeature.tabularFigures()],
+    );
+    final explanation = peak == null
+        ? result?.unavailableReason ?? analysis?.error ?? waiting
+        : switch (series) {
+            FrequencySeries.adcPercussion ||
+            FrequencySeries.fusedPercussion =>
+              'Typical tap cadence',
+            _ => 'Candidate estimate',
+          };
+    final range = '${band.minHz}–${band.maxHz} Hz';
     return Container(
       key: ValueKey(key ?? 'frequency-result-${series.name}'),
       padding: const EdgeInsets.all(16),
@@ -699,29 +801,24 @@ class _ImuAnalysisPageState extends State<ImuAnalysisPage> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Text(series.label, style: theme.textTheme.titleSmall),
-          Text('${band.minHz}–${band.maxHz} Hz',
-              style: theme.textTheme.bodySmall),
+          _ReadoutLine(series.label,
+              style: labelStyle, lines: largeText ? 2 : 1),
+          _ReadoutLine(range, style: detailStyle),
           const SizedBox(height: 8),
           ExcludeSemantics(
             excluding: peak == null,
-            child: Text(
+            child: _ReadoutLine(
               peak == null ? '—' : '${peak.toStringAsFixed(2)} Hz',
-              style: theme.textTheme.headlineMedium
-                  ?.copyWith(fontWeight: FontWeight.bold),
+              style: peakStyle,
+              fit: true,
             ),
           ),
           const SizedBox(height: 4),
-          Text(
-            peak == null
-                ? result?.unavailableReason ?? analysis?.error ?? waiting
-                : switch (series) {
-                    FrequencySeries.adcPercussion ||
-                    FrequencySeries.fusedPercussion =>
-                      'Typical tap cadence',
-                    _ => 'Candidate estimate',
-                  },
-            style: theme.textTheme.bodySmall,
+          Tooltip(
+            message: explanation,
+            excludeFromSemantics: true,
+            child: _ReadoutLine(explanation,
+                style: detailStyle, lines: largeText ? 4 : 3),
           ),
         ],
       ),
@@ -856,10 +953,16 @@ class _ImuAnalysisPageState extends State<ImuAnalysisPage> {
           now: _now(),
         ),
         const SizedBox(height: 12),
-        OutlinedButton.icon(
-          onPressed: history.isEmpty || _saving ? null : _saveBuffer,
-          icon: const Icon(Icons.download),
-          label: Text('Save buffer CSV (${history.length} estimates)'),
+        SizedBox(
+          width: double.infinity,
+          child: OutlinedButton.icon(
+            onPressed: history.isEmpty || _saving ? null : _saveBuffer,
+            icon: const Icon(Icons.download),
+            label: FittedBox(
+              fit: BoxFit.scaleDown,
+              child: Text('Save buffer CSV (${history.length} estimates)'),
+            ),
+          ),
         ),
       ],
     );
@@ -994,7 +1097,8 @@ class _ImuAnalysisPageState extends State<ImuAnalysisPage> {
                   Semantics(
                     container: true,
                     header: true,
-                    child: Text('Single glove · live sensors',
+                    child: Text(
+                        '${widget.gloveLabel ?? 'Single glove'} · live sensors',
                         style: theme.textTheme.headlineSmall),
                   ),
                   const SizedBox(height: 8),
@@ -1050,6 +1154,39 @@ class _ImuAnalysisPageState extends State<ImuAnalysisPage> {
           ),
         ),
       ),
+    );
+  }
+}
+
+/// Reserves the same space for a live value and its unavailable state.
+class _ReadoutLine extends StatelessWidget {
+  const _ReadoutLine(this.text,
+      {required this.style, this.lines = 1, this.fit = false});
+
+  final String text;
+  final TextStyle style;
+  final int lines;
+  final bool fit;
+
+  @override
+  Widget build(BuildContext context) {
+    const lineHeight = 1.25;
+    final height = MediaQuery.textScalerOf(context).scale(style.fontSize!) *
+        lineHeight *
+        lines;
+    final label = Text(text,
+        maxLines: lines,
+        overflow: TextOverflow.ellipsis,
+        style: style.copyWith(height: lineHeight));
+    return SizedBox(
+      height: height.ceilToDouble() + 1,
+      child: fit
+          ? FittedBox(
+              alignment: AlignmentDirectional.centerStart,
+              fit: BoxFit.scaleDown,
+              child: label,
+            )
+          : label,
     );
   }
 }

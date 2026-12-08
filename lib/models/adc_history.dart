@@ -86,12 +86,14 @@ class AdcHistoryPoint {
 
 /// Bounded in arrival order; call clear when the connection/device changes.
 class AdcHistory {
+  final int gloveId;
   int _maxSamples;
   final ListQueue<AdcHistoryPoint> _points = ListQueue();
   final SampleTimeline _timeline = SampleTimeline();
 
-  AdcHistory({int maxSamples = 6000})
-      : assert(maxSamples > 0),
+  AdcHistory({this.gloveId = 0, int maxSamples = 6000})
+      : assert(gloveId == 0 || gloveId == 1),
+        assert(maxSamples > 0),
         _maxSamples = maxSamples;
 
   int get maxSamples => _maxSamples;
@@ -104,6 +106,7 @@ class AdcHistory {
   }
 
   List<AdcHistoryPoint> get points => List.unmodifiable(_points);
+  int get sampleCount => _points.length;
   bool get isEmpty => _points.isEmpty;
   AdcHistoryPoint? get latest => _points.isEmpty ? null : _points.last;
 
@@ -130,23 +133,44 @@ class AdcHistory {
       {DateTime? receivedAt, void Function(AdcHistoryPoint)? onPoint}) {
     final decoded = AdcSample.decodeAll(bytes);
     if (decoded == null) return false;
-    final samples = decoded.where((sample) => sample.gloveId == 0).toList();
-    final arrival = receivedAt ?? DateTime.now();
-    final isBatch = samples.isNotEmpty && samples.first.version == 3;
+    addSamples(decoded,
+        receivedAt: receivedAt ?? DateTime.now(), onPoint: onPoint);
+    return true;
+  }
+
+  /// Adds the rows for this glove from an already validated notification.
+  void addSamples(
+    Iterable<AdcSample> decoded, {
+    required DateTime receivedAt,
+    void Function(AdcHistoryPoint)? onPoint,
+  }) {
+    final samples = <AdcSample>[];
+    var previous = latest?.sample;
+    for (final sample in decoded) {
+      if (sample.gloveId != gloveId) continue;
+      if (sample.version == 3 && previous?.version == 3) {
+        final delta = (sample.sequence - previous!.sequence) & 0xffffffff;
+        if (delta == 0 || delta >= 0x80000000) continue;
+      }
+      samples.add(sample);
+      previous = sample;
+    }
+    if (samples.isEmpty) return;
+    final isBatch = samples.first.version == 3;
     if (!isBatch) _timeline.reset();
     final times = isBatch
         ? _timeline.mapBatch(
-            samples.map((sample) => sample.timestampMs).toList(), arrival)
+            samples.map((sample) => sample.timestampMs).toList(), receivedAt)
         : null;
     for (var i = 0; i < samples.length; i++) {
-      final point = AdcHistoryPoint(arrival, samples[i], sampleTime: times?[i]);
+      final point =
+          AdcHistoryPoint(receivedAt, samples[i], sampleTime: times?[i]);
       _points.addLast(point);
       onPoint?.call(point);
     }
     while (_points.length > _maxSamples) {
       _points.removeFirst();
     }
-    return true;
   }
 
   void clear() {

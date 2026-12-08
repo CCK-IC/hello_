@@ -9,11 +9,15 @@ import 'imu_frequency_analysis.dart';
 String frequencyRecordingCsv(
   Iterable<FrequencyHistoryPoint> points, {
   required DateTime startedAt,
+  int? gloveSlot,
+  String? deviceId,
 }) {
+  final hasGloveIdentity = gloveSlot != null || deviceId != null;
   final output = StringBuffer()
     ..writeln('estimate_time_utc,elapsed_ms,sensor,window_duration_ms,'
         'sample_count,sample_rate_hz,nyquist_hz,analysis_error,'
-        'band,band_min_hz,band_max_hz,candidate_peak_hz,unavailable_reason');
+        'band,band_min_hz,band_max_hz,candidate_peak_hz,unavailable_reason'
+        '${hasGloveIdentity ? ',device_id,glove_slot' : ''}');
 
   for (final point in points) {
     final adcName = 'adc_ch_${point.adcChannel + 1}';
@@ -40,6 +44,7 @@ String frequencyRecordingCsv(
           band?.band.maxHz,
           band?.peakHz,
           band?.unavailableReason ?? analysis.error,
+          if (hasGloveIdentity) ...[deviceId, gloveSlot],
         ];
         output.writeln(values.map(_csvCell).join(','));
       }

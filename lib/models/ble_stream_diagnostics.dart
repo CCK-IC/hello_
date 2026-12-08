@@ -32,6 +32,8 @@ class BleStreamDiagnostics {
 
   void recordMalformed() => invalidPackets++;
 
+  void resetSlot(int gloveId) => _previous.remove(gloveId);
+
   void recordFrame(List<RawImuSample> entries) {
     frames++;
     samples += entries.length;

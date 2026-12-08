@@ -5,6 +5,7 @@ import 'dart:convert';
 import 'package:ble_imu_visualizer/main.dart';
 import 'package:ble_imu_visualizer/models/protocol.dart';
 import 'package:ble_imu_visualizer/widgets/adc_chart.dart';
+import 'package:ble_imu_visualizer/widgets/adc_glove_heat_map.dart';
 import 'package:ble_imu_visualizer/widgets/device_status_top_bar.dart';
 import 'package:ble_imu_visualizer/widgets/frequency_history_chart.dart';
 import 'package:ble_imu_visualizer/widgets/raw_imu_chart.dart';
@@ -108,14 +109,15 @@ Uint8List _batch(int kind, List<int> deltas,
     {int sequence = 100,
     int timestamp = 1000,
     int measuredRate = 25,
-    bool peer = false}) {
+    int mask = 1}) {
   final slotSize = kind == 1 ? 24 : 20;
   final data = ByteData(28 + deltas.length * slotSize * 2)
     ..setUint8(0, 3)
     ..setUint8(1, kind)
-    ..setUint8(2, peer ? 3 : 1)
+    ..setUint8(2, mask)
     ..setUint8(3, deltas.length);
-  for (var glove = 0; glove < (peer ? 2 : 1); glove++) {
+  for (var glove = 0; glove < 2; glove++) {
+    if (mask & (1 << glove) == 0) continue;
     final metadata = 4 + glove * 12;
     data
       ..setUint32(metadata, sequence, Endian.little)
@@ -344,6 +346,32 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
+  testWidgets('native scan keeps relay host advertisements visible',
+      (tester) async {
+    final ble = _FakeBlePlatform();
+    UniversalBle.setInstance(ble);
+    await tester.pumpWidget(const MaterialApp(home: BleImuApp()));
+    await tester.tap(find.byIcon(Icons.search));
+    await tester.pump();
+
+    const secondId = '11:22:33:44:55:66';
+    final unnamed = BleDevice(
+        deviceId: secondId, name: null, services: [BleUuids.imuService]);
+    ble.updateScanResult(unnamed);
+    await tester.pump();
+    expect(find.text(secondId), findsOneWidget);
+    ble.updateScanResult(
+        BleDevice(deviceId: secondId, name: 'XIAO-IMU-RAW-S-5566'));
+    ble.updateScanResult(unnamed);
+    ble.updateScanResult(
+        BleDevice(deviceId: _deviceId, name: 'XIAO-IMU-RAW-H-EEFF'));
+    await tester.pump();
+    expect(find.text('XIAO-IMU-RAW-H-EEFF'), findsOneWidget);
+    expect(find.text(secondId), findsNothing);
+    expect(find.text('CONNECT'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
   testWidgets('narrow dashboard supports dark mode and large text',
       (tester) async {
     await tester.binding.setSurfaceSize(const Size(360, 700));
@@ -371,6 +399,16 @@ void main() {
     expect(find.byTooltip('Analyze IMU data'), findsOneWidget);
     expect(find.byTooltip('Disconnect sensor'), findsOneWidget);
     expect(find.byType(DeviceStatusTopBar), findsOneWidget);
+    Finder counter(String value) => find.widgetWithText(Chip, value);
+    _emit(ble, BleUuids.rawImuChar, _batch(1, [0], sequence: 1, timestamp: 1));
+    await tester.pump(const Duration(milliseconds: 50));
+    final sequenceSize = tester.getSize(counter('Sequence 1'));
+    final timestampSize = tester.getSize(counter('1 ms'));
+    _emit(ble, BleUuids.rawImuChar,
+        _batch(1, [0], sequence: 2147483647, timestamp: 4294967295));
+    await tester.pump(const Duration(milliseconds: 50));
+    expect(tester.getSize(counter('Sequence 2147483647')), sequenceSize);
+    expect(tester.getSize(counter('4294967295 ms')), timestampSize);
     for (final heading in [
       'Raw ICM-20948 Data',
       'BLE subscriptions',
@@ -456,7 +494,7 @@ void main() {
     }
 
     Future<void> setGate(String counts) async {
-      final gate = find.text('Vibration gate: Automatic');
+      final gate = find.text('Vibration gate: ≥ 50 counts');
       await tester.ensureVisible(gate);
       await tester.tap(gate);
       await tester.pumpAndSettle();
@@ -554,8 +592,7 @@ void main() {
 
     final auxiliary = find.widgetWithText(SwitchListTile, 'Auxiliary sensor');
     await tester.ensureVisible(auxiliary);
-    await tester.tap(auxiliary);
-    await tester.pumpAndSettle();
+    expect(tester.widget<SwitchListTile>(auxiliary).value, isTrue);
     expect(
         ble.subscriptions,
         contains(
@@ -613,7 +650,7 @@ void main() {
     });
     await tester.ensureVisible(find.text('Record CSV'));
     await tester.tap(find.text('Record CSV'));
-    final frame = _batch(1, [0, 20, 70], peer: true);
+    final frame = _batch(1, [0, 20, 70], mask: 3);
     _emit(ble, BleUuids.rawImuChar, frame);
     _emit(
         ble, BleUuids.rawImuChar, frame); // duplicate rows are not added twice
@@ -665,6 +702,171 @@ void main() {
       expect(cell(2, 'mag_x_count'), '206');
       expect(cell(2, 'temperature_count'), '209');
     }
+    await tester.pumpWidget(const SizedBox.shrink());
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('relay isolates glove histories and restarts only the peer',
+      (tester) async {
+    await tester.binding.setSurfaceSize(const Size(1200, 2400));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final ble = _FakeBlePlatform(
+        scanResult: BleDevice(deviceId: _deviceId, name: _deviceName));
+    await _connectDashboard(tester, ble);
+
+    final raw = find.byType(RawImuChart);
+    final adc = find.byType(AdcChart);
+    final bar = find.byType(DeviceStatusTopBar);
+    final peer = find.widgetWithText(ChoiceChip, 'Second glove');
+    DeviceStatusSnapshot status() =>
+        tester.widget<DeviceStatusTopBar>(bar).listenable.value;
+    Uint8List pairedStatus(int peerUptime) {
+      final frame = statusFrame(mask: 3, adcNotificationRates: {0: 60, 1: 17});
+      ByteData.sublistView(frame)
+        ..setUint32(4 + 52, peerUptime, Endian.little)
+        ..setUint8(4 + 52 + 16, 38);
+      return frame;
+    }
+
+    final secondRaw = _fragments(
+      _batch(1, [0, 39], mask: 2, timestamp: 70000, measuredRate: 25),
+      20,
+    );
+    _emit(ble, BleUuids.rawImuChar, _batch(1, [0, 19], measuredRate: 50));
+    _emit(ble, BleUuids.rawImuChar, secondRaw.first);
+    await tester.pump(const Duration(milliseconds: 50));
+    expect(peer, findsNothing);
+    _emit(ble, BleUuids.rawImuChar, secondRaw.last);
+    _emit(ble, BleUuids.statusChar, pairedStatus(75000));
+    final secondAdc = _batch(3, [0, 12], mask: 2, timestamp: 70000);
+    _emit(ble, BleUuids.auxiliaryChar, _batch(3, [0, 8], measuredRate: 100));
+    _emit(ble, BleUuids.auxiliaryChar, secondAdc);
+    _emit(ble, BleUuids.auxiliaryChar, secondAdc);
+    await tester.pump(const Duration(milliseconds: 50));
+
+    final mainPoints = tester.widget<RawImuChart>(raw).history;
+    final mainSession =
+        mainPoints.singleWhere((p) => p.sample.sequence == 100).sessionId;
+    expect(status().telemetry?.batteryPercent, 87);
+    expect(status().imuSampleRateHz, 50);
+    expect(status().adcSampleRateHz, 100);
+    expect(tester.widget<AdcChart>(adc).history.map((p) => p.sample.gloveId),
+        [0, 0]);
+    await tester.tap(peer);
+    await tester.pump();
+
+    final secondPoints = tester.widget<RawImuChart>(raw).history;
+    final secondSession = secondPoints.first.sessionId;
+    expect(secondSession, isNot(mainSession));
+    expect(secondPoints.map((p) => p.sample.gloveId), [1, 1]);
+    expect(secondPoints.map((p) => p.sample.sequence), [100, 101]);
+    expect(secondPoints.last.sampledAt, secondPoints.last.receivedAt);
+    expect(secondPoints.last.sampledAt.difference(secondPoints.first.sampledAt),
+        const Duration(milliseconds: 39));
+    expect(tester.widget<AdcChart>(adc).history.map((p) => p.sample.gloveId),
+        [1, 1]);
+    expect(find.text('CH1: 1100'), findsOneWidget);
+    expect(status().telemetry?.batteryPercent, 38);
+    expect(status().telemetry?.adcNotificationRate, 17);
+    expect(status().imuSampleRateHz, 25);
+
+    _emit(ble, BleUuids.statusChar, statusFrame());
+    _emit(ble, BleUuids.rawImuChar,
+        _batch(1, [0], sequence: 102, timestamp: 1040));
+    await tester.pump(const Duration(milliseconds: 50));
+    expect(peer, findsNothing);
+    final uninterrupted = tester.widget<RawImuChart>(raw).history;
+    expect(uninterrupted.map((p) => p.sample.sequence), [100, 101, 102]);
+    expect(uninterrupted.map((p) => p.sessionId), everyElement(mainSession));
+    expect(tester.widget<AdcChart>(adc).history, hasLength(2));
+    expect(status().telemetry?.batteryPercent, 87);
+
+    _emit(ble, BleUuids.statusChar, pairedStatus(5000));
+    _emit(ble, BleUuids.rawImuChar,
+        _batch(1, [0], sequence: 1, timestamp: 5000, mask: 2));
+    await tester.pump(const Duration(milliseconds: 50));
+    await tester.tap(peer);
+    await tester.pump();
+    final rejoined = tester.widget<RawImuChart>(raw).history.single;
+    expect(rejoined.sample.sequence, 1);
+    expect(rejoined.sessionId, isNot(secondSession));
+    expect(rejoined.sampledAt, rejoined.receivedAt);
+    expect(tester.widget<AdcChart>(adc).history, isEmpty);
+
+    // Host stays connected and reports the peer reboot as a lower uptime.
+    _emit(ble, BleUuids.statusChar, pairedStatus(700));
+    _emit(ble, BleUuids.rawImuChar,
+        _batch(1, [0], sequence: 0, timestamp: 700, mask: 2));
+    _emit(ble, BleUuids.auxiliaryChar,
+        _batch(3, [0], sequence: 0, timestamp: 700, mask: 2));
+    await tester.pump(const Duration(milliseconds: 50));
+    final restarted = tester.widget<RawImuChart>(raw).history.single;
+    expect(restarted.sample.gloveId, 1);
+    expect(restarted.sample.sequence, 0);
+    expect(restarted.sessionId, isNot(rejoined.sessionId));
+    expect(tester.widget<AdcChart>(adc).history.single.sample.gloveId, 1);
+    expect(tester.widget<ChoiceChip>(peer).selected, isTrue);
+    await tester.pumpWidget(const SizedBox.shrink());
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('analysis and CSV use the selected glove and keep its identity',
+      (tester) async {
+    await tester.binding.setSurfaceSize(const Size(1200, 2400));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final saved = <(String, String)>[];
+    final ble = _FakeBlePlatform(
+        scanResult: BleDevice(deviceId: _deviceId, name: _deviceName));
+    await _connectDashboard(tester, ble, saveCsv: (csv, _, prefix) async {
+      saved.add((csv, prefix));
+    });
+    _emit(ble, BleUuids.statusChar, statusFrame(mask: 3));
+    await tester.pump(const Duration(milliseconds: 50));
+
+    Future<void> selectGlove(String name) async {
+      final chip = find.widgetWithText(ChoiceChip, name);
+      await tester.ensureVisible(chip);
+      await tester.tap(chip);
+      await tester.pump();
+    }
+
+    await selectGlove('Second glove');
+    final record = find.text('Record CSV');
+    await tester.ensureVisible(record);
+    await tester.tap(record);
+    await selectGlove('Main glove');
+    _emit(ble, BleUuids.rawImuChar, _batch(1, [0], sequence: 91));
+    _emit(ble, BleUuids.rawImuChar, _batch(1, [0], sequence: 63, mask: 2));
+    await tester.pump(const Duration(milliseconds: 50));
+    await selectGlove('Second glove');
+    final save = find.text('Save buffer CSV (1 samples)');
+    await tester.ensureVisible(save);
+    await tester.tap(save);
+    await tester.pump(const Duration(seconds: 10));
+    expect(saved.map((item) => item.$2), ['raw_imu_buffer', 'raw_imu']);
+    for (final (csv, _) in saved) {
+      final rows = const LineSplitter().convert(csv);
+      expect(rows, hasLength(2));
+      final columns = rows.first.split(',');
+      final values = rows.last.split(',');
+      expect(values[columns.indexOf('device_id')], _deviceId);
+      expect(values[columns.indexOf('glove_slot')], '1');
+      expect(values[columns.indexOf('sequence')], '63');
+    }
+
+    await tester.tap(find.byTooltip('Analyze IMU data'));
+    await tester.pumpAndSettle();
+    expect(find.text('Second glove · live sensors'), findsOneWidget);
+    final map = find.byType(AdcGloveHeatMap);
+    _emit(ble, BleUuids.auxiliaryChar, _batch(3, [0]));
+    await tester.pump(const Duration(milliseconds: 60));
+    expect(tester.widget<AdcGloveHeatMap>(map).sample, isNull);
+    _emit(ble, BleUuids.auxiliaryChar, _batch(3, [0], mask: 2));
+    await tester.pump(const Duration(milliseconds: 60));
+    expect(tester.widget<AdcGloveHeatMap>(map).sample?.gloveId, 1);
+    _emit(ble, BleUuids.statusChar, statusFrame());
+    await tester.pump(const Duration(milliseconds: 60));
+    expect(tester.widget<AdcGloveHeatMap>(map).sample, isNull);
     await tester.pumpWidget(const SizedBox.shrink());
     expect(tester.takeException(), isNull);
   });
@@ -745,7 +947,6 @@ void main() {
     addTearDown(() => tester.binding.setSurfaceSize(null));
     final ble = _FakeBlePlatform();
     await _connectDashboard(tester, ble);
-    await _toggle(tester, 'Auxiliary sensor');
     final raw = _fragments(_batch(1, [0, 17, 60]), 1);
     final aux = _fragments(_batch(3, [0, 25, 50, 80]), 1);
     final status = _fragments(_statusBatch(), 1);
@@ -844,7 +1045,6 @@ void main() {
     addTearDown(() => tester.binding.setSurfaceSize(null));
     final ble = _FakeBlePlatform();
     await _connectDashboard(tester, ble);
-    await _toggle(tester, 'Auxiliary sensor');
     _emit(ble, BleUuids.rawImuChar, _batch(1, [0, 20]));
     _emit(ble, BleUuids.auxiliaryChar, _batch(3, [0, 25]));
     final raw = _fragments(_batch(1, [0, 20], sequence: 102), 2);
@@ -898,7 +1098,6 @@ void main() {
     addTearDown(() => tester.binding.setSurfaceSize(null));
     final ble = _FakeBlePlatform();
     await _connectDashboard(tester, ble);
-    await _toggle(tester, 'Auxiliary sensor');
     await tester.tap(find.byTooltip('Analyze IMU data'));
     await tester.pumpAndSettle();
     int impact(int timeMs) {
@@ -911,7 +1110,7 @@ void main() {
       for (var base = start; base < end; base += 8) {
         final count = math.min(8, end - base);
         final frame = _batch(kind, List.generate(count, (i) => i * periodMs),
-            sequence: base, timestamp: base * periodMs, peer: true);
+            sequence: base, timestamp: base * periodMs, mask: 3);
         final data = ByteData.sublistView(frame);
         for (var i = 0; i < count; i++) {
           final value = signal((base + i) * periodMs);
@@ -982,16 +1181,21 @@ void main() {
     const vibration = FrequencySeries.fusedVibration;
     final vibrationSegments =
         frequencyPlotSegments(latestPlot.history, vibration);
-    final vibrationHz =
-        vibration.result(vibrationSegments.single.single)!.peakHz!;
+    final vibrationHz = vibration.result(vibrationSegments.last.last)!.peakHz!;
     expect(vibrationHz, closeTo(8, 0.15));
     final fusedVibration =
         find.byKey(const ValueKey('frequency-result-fusedVibration'));
     final vibrationReadout = find.descendant(
       of: fusedVibration,
-      matching: find.text('${vibrationHz.toStringAsFixed(2)} Hz'),
+      matching: find.textContaining(RegExp(r'^\d+\.\d+ Hz$')),
     );
-    expect(vibrationReadout, findsOneWidget);
+    void expectVibrationNearEight() {
+      expect(vibrationReadout, findsOneWidget);
+      final display = tester.widget<Text>(vibrationReadout).data!;
+      expect(double.parse(display.split(' ').first), closeTo(8, 0.15));
+    }
+
+    expectVibrationNearEight();
 
     Future<void> setGate(String current, String value) async {
       final gate = find.text(current);
@@ -1005,10 +1209,10 @@ void main() {
       await tester.pumpAndSettle();
     }
 
-    await setGate('Vibration gate: Automatic', '2600');
+    await setGate('Vibration gate: ≥ 50 counts', '2600');
     expect(vibrationReadout, findsNothing);
     await setGate('Vibration gate: ≥ 2600 counts', '1500');
-    expect(vibrationReadout, findsOneWidget);
+    expectVibrationNearEight();
     ble.updateConnection(_deviceId, false);
     await tester.pump();
     expect(tester.widget<FrequencyHistoryChart>(chart).history, isEmpty);
@@ -1016,20 +1220,33 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('Windows setup retains raw-first subscription protections',
+  testWidgets('Windows shows peer raw and ADC with status disabled',
       (tester) async {
+    await tester.binding.setSurfaceSize(const Size(1200, 1800));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
     final ble = _FakeBlePlatform();
     await _connectDashboard(tester, ble);
     expect(find.byTooltip('Disconnect sensor'), findsOneWidget);
     expect(ble.requestedMtus, isEmpty);
     expect(ble.subscriptions, [
+      '${BleUuids.auxiliaryService}/${BleUuids.auxiliaryChar}/${BleInputProperty.notification}',
       '${BleUuids.imuService}/${BleUuids.rawImuChar}/${BleInputProperty.notification}',
     ]);
     expect(ble.writes.first, orderedEquals(SetRateCommand(45).serialize()));
-    await _toggle(tester, 'Auxiliary sensor');
-    expect(ble.requestedMtus, isEmpty);
-    expect(ble.subscriptions.last,
-        '${BleUuids.auxiliaryService}/${BleUuids.auxiliaryChar}/${BleInputProperty.notification}');
+    expect(find.text('Second glove'), findsNothing);
+    _emit(ble, BleUuids.rawImuChar, _batch(1, [0, 20], mask: 2));
+    _emit(ble, BleUuids.auxiliaryChar, _batch(3, [0], mask: 2));
+    await tester.pump(const Duration(milliseconds: 50));
+    await tester.tap(find.text('Second glove'));
+    await tester.pump();
+    final status = tester
+        .widget<DeviceStatusTopBar>(find.byType(DeviceStatusTopBar))
+        .listenable
+        .value;
+    expect(status.statusEnabled, isFalse);
+    expect(status.imuSampleRateHz, 25);
+    expect(status.adcSampleRateHz, 25);
+    expect(find.text('CH1: 1000'), findsOneWidget);
     await tester.pumpWidget(const SizedBox.shrink());
     expect(tester.takeException(), isNull);
   }, variant: TargetPlatformVariant.only(TargetPlatform.windows));

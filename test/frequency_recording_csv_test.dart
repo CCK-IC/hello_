@@ -91,8 +91,11 @@ void main() {
         fused: analysis([percussion, vibration]),
         adcChannel: 2,
       ),
-    ], startedAt: start);
-    final rows = csv.trim().split('\n').skip(1).map((row) => row.split(','));
+    ], startedAt: start, deviceId: 'relay-address', gloveSlot: 1);
+    final lines = csv.trim().split('\n');
+    expect(lines.first, endsWith(',device_id,glove_slot'));
+    expect(lines.skip(1), everyElement(endsWith(',relay-address,1')));
+    final rows = lines.skip(1).map((row) => row.split(','));
     expect(rows.map((row) => (row[2], row[8], num.parse(row[11]))), [
       ('gyroscope', 'Percussion', 2),
       ('gyroscope', 'Vibration', 8),

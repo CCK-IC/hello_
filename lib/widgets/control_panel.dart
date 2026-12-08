@@ -157,6 +157,7 @@ class ControlPanel extends StatefulWidget {
   final Future<void> Function(BleControlCommand cmd) onSendCommand;
   final List<String> commandHistory;
   final int? initialRateHz;
+  final bool mainGloveOnly;
 
   /// If supplied, the owner retains and disposes this controller.
   final ControlPanelController? controller;
@@ -167,6 +168,7 @@ class ControlPanel extends StatefulWidget {
     required this.commandHistory,
     this.initialRateHz,
     this.controller,
+    this.mainGloveOnly = false,
   });
 
   @override
@@ -478,6 +480,8 @@ class _ControlPanelState extends State<ControlPanel> {
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
             heading('Control Commands', theme.textTheme.titleLarge),
+            if (widget.mainGloveOnly)
+              const Text('Commands control the main glove.'),
             const SizedBox(height: 12),
             heading('Stream settings', theme.textTheme.titleMedium),
             const SizedBox(height: 8),

@@ -5,9 +5,12 @@ import 'dart:math' as math;
 import 'package:ble_imu_visualizer/models/adc_history.dart';
 import 'package:ble_imu_visualizer/models/protocol.dart';
 import 'package:ble_imu_visualizer/models/raw_imu_history.dart';
+import 'package:ble_imu_visualizer/widgets/adc_glove_heat_map.dart';
 import 'package:ble_imu_visualizer/widgets/imu_analysis_page.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+
+import 'batch_test_fixtures.dart' show sensorFrame;
 
 RawImuHistoryPoint sample(int index, DateTime start, {int? timestampMs}) {
   final ms = timestampMs ?? index * 40;
@@ -121,6 +124,59 @@ void main() {
     expect(tester.takeException(), isNull);
     await tester.pumpWidget(const SizedBox());
     unawaited(samples.close());
+  });
+
+  testWidgets('live ADC heat map and frequency cards keep their geometry',
+      (tester) async {
+    await tester.binding.setSurfaceSize(const Size(1200, 2400));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final imu = StreamController<RawImuHistoryPoint?>(sync: true);
+    final adc = StreamController<AdcHistoryPoint?>(sync: true);
+    final start = DateTime.utc(2026);
+    var now = start;
+    await tester.pumpWidget(MaterialApp(
+      home: ImuAnalysisPage(
+        samples: imu.stream,
+        adcSamples: adc.stream,
+        clock: () => now,
+      ),
+    ));
+
+    final map = find.byType(AdcGloveHeatMap);
+    final card = find.byKey(const ValueKey('frequency-result-0'));
+    final cardSize = tester.getSize(card);
+    final mapSize = tester.getSize(map);
+    final mapPosition = tester.getTopLeft(map);
+    expect(mapPosition.dx, greaterThan(tester.getTopRight(card).dx));
+    expect(tester.widget<AdcGloveHeatMap>(map).sample, isNull);
+
+    final reading = AdcSample.decode(sensorFrame(kind: 3, rows: 1))!;
+    adc.add(AdcHistoryPoint(now, reading));
+    await tester.pump(const Duration(milliseconds: 50));
+    expect(tester.widget<AdcGloveHeatMap>(map).sample, same(reading));
+    for (var i = 0; i <= 150; i++) {
+      imu.add(sample(i, start));
+    }
+    await tester.pump(const Duration(seconds: 1));
+    expect(find.text('1.99 Hz'), findsOneWidget);
+    expect(tester.getSize(card), cardSize);
+    expect(tester.getSize(map), mapSize);
+    expect(tester.getTopLeft(map), mapPosition);
+
+    now = now.add(const Duration(seconds: 4));
+    await tester.pump(const Duration(seconds: 1));
+    expect(tester.widget<AdcGloveHeatMap>(map).sample, isNull);
+    expect(tester.getSize(card), cardSize);
+    expect(tester.getSize(map), mapSize);
+
+    await tester.binding.setSurfaceSize(const Size(320, 2400));
+    await tester.pump();
+    expect(
+        tester.getTopLeft(map).dy, greaterThan(tester.getBottomLeft(card).dy));
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox());
+    unawaited(imu.close());
+    unawaited(adc.close());
   });
 
   testWidgets('timed recording saves automatically and keeps a retry copy',

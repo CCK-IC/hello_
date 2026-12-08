@@ -1,11 +1,15 @@
 # Paired sensor batches, protocol v3
 
-All integers are little endian. Every custom sensor notification uses v3. UUIDs
-are unchanged. Slot 0 is the transmitting/local glove. Slot 1 is reserved for a
-future second glove. Presence masks 1, 2 and 3 are valid for decoding. Every frame physically includes both slots; absent slot
-metadata and sample bytes MUST be zero. A presence mask distinguishes an absent
-glove from real zero measurements. This release transmits mask 0x01 only. There
-is no master/slave discovery, pairing, relay or synchronization implementation.
+All integers are little endian. Every custom sensor notification uses v3 and
+the same UUIDs. Slot 0 is the transmitting glove. Slot 1 is the relayed glove.
+Presence masks 1, 2 and 3 are valid for decoding. Every frame physically includes
+both slots. Absent slot metadata and sample bytes MUST be zero.
+
+Firmware 2.0.0 Host builds receive mask 1 from the Slave and forward its sensor
+batches as mask 2 while continuing to send local sensor batches as mask 1. The
+Host sends status with mask 3 when it has a Slave snapshot and mask 1 until a
+snapshot arrives or after the Slave disconnects. Each BLE link fragments for its
+own ATT MTU. Glove clocks, sample rates and sequences are independent.
 
 ## Sensor frames (raw=1, quaternion=2, AUX=3)
 
@@ -15,7 +19,7 @@ Common 28-byte header:
 |---|---:|---|
 | 0 | 1 | version=3 |
 | 1 | 1 | kind: 1 raw, 2 quaternion, 3 AUX |
-| 2 | 1 | present slots: bit0 local, bit1 reserved peer; other bits zero |
+| 2 | 1 | present slots: bit0 local, bit1 relayed peer; other bits zero |
 | 3 | 1 | sample row count, 1..8 |
 | 4 | 12 | slot 0 metadata |
 | 16 | 12 | slot 1 metadata (zero while absent) |
@@ -137,5 +141,5 @@ is not replayed into another session. Never hold sensor locks while sending.
 App ingestion expands every batch entry into history, analysis and CSV using
 the original device timestamp and sequence. Preserve true callback arrival
 separately from a derived chart time; do not collapse a batch onto one chart X
-coordinate. Glove IDs are retained in decoded records/export, and reserved
-slots do not create synthetic readings or mix into the local analysis pipeline.
+coordinate. Glove IDs keep histories, analysis, and exports separate. Absent
+slots contribute no samples.
