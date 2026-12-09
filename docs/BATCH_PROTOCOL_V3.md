@@ -98,6 +98,11 @@ Existing control commands remain unchanged. Firmware 1.4.1 additionally accepts
 enabled. The app enables this control for firmware 1.4.1 or later. Measured ADC
 rate is reported in AUX metadata. Legacy firmware is still decoded by the app.
 
+Firmware 2.0.1 accepts the one-byte command `09` to request motion-sensor
+recovery on the connected glove. In relay mode the app sends it to the Host.
+The one-byte command `06` resets the DMP FIFO on DMP builds. A successful
+write acknowledges the request. A resumed hardware sample confirms recovery.
+
 ## MTU and fragmentation
 
 Preferred ATT MTU is 247. Characteristic value capacity is min(MTU-3,512).

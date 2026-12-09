@@ -1,10 +1,18 @@
 # BLE project handoff
 
-Last updated: 2026-12-08. Update this file after each meaningful test or change,
+Last updated: 2026-12-09. Update this file after each meaningful test or change,
 including the result, relevant commit, and remaining work. Share the updated
 file through the repository's normal Git workflow so other checkouts receive it.
 
 The app and sensor firmware are separate repositories. Mac and Windows also use separate checkouts: verify each checkout's repository, branch, commits, and local changes before transferring work. A commit in one checkout does not automatically update another.
+
+## IMU recovery actions, app 2.0.1+10
+
+- **Recover IMU stall** sends `0x09`, which schedules sensor reconfiguration on
+  firmware 2.0.1 or later. **Reset DMP FIFO** keeps the existing `0x06` command
+  for DMP builds. The two controls target the Host in a relay session.
+- The panel shows the result of the BLE write. Fresh motion samples confirm
+  that the hardware recovered.
 
 ## Dual-glove relay, app 2.0.0+9
 

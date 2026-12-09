@@ -24,8 +24,10 @@ class _FakeBlePlatform extends UniversalBlePlatform {
   final BleDevice? scanResult;
   bool connected = false;
   bool rejectAdcRate = false;
+  bool rejectImuStallRecovery = false;
   final subscriptions = <String>[];
   final writes = <Uint8List>[];
+  (String, String, String, BleOutputProperty)? lastWriteDestination;
   final requestedMtus = <int>[];
   int? negotiatedMtu;
 
@@ -73,7 +75,10 @@ class _FakeBlePlatform extends UniversalBlePlatform {
       Uint8List value,
       BleOutputProperty bleOutputProperty) async {
     writes.add(Uint8List.fromList(value));
-    if (rejectAdcRate && value.first == 0x08) {
+    lastWriteDestination =
+        (deviceId, service, characteristic, bleOutputProperty);
+    if ((rejectAdcRate && value.first == 0x08) ||
+        (rejectImuStallRecovery && value.first == 0x09)) {
       throw StateError('Unsupported command');
     }
   }
@@ -201,6 +206,79 @@ void main() {
     expect(SetAdcRateCommand(200).serialize(), [0x08, 200, 0]);
     expect(() => SetAdcRateCommand(0), throwsRangeError);
     expect(() => SetAdcRateCommand(201), throwsRangeError);
+  });
+
+  test('IMU actions encode distinct single-byte control commands', () {
+    expect(RecoverImuStallCommand().serialize(), [0x09]);
+    expect(ResetImuFifoCommand().serialize(), [0x06]);
+  });
+
+  testWidgets('IMU actions write to the Host with the second glove selected',
+      (tester) async {
+    await tester.binding.setSurfaceSize(const Size(1200, 1800));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final ble = _FakeBlePlatform(
+      scanResult: BleDevice(deviceId: _deviceId, name: _deviceName),
+    );
+    await _connectDashboard(tester, ble);
+    _emit(ble, BleUuids.statusChar, statusFrame(mask: 3));
+    await tester.pump(const Duration(milliseconds: 50));
+    final secondGlove = find.widgetWithText(ChoiceChip, 'Second glove');
+    await tester.ensureVisible(secondGlove);
+    await tester.tap(secondGlove);
+    await tester.pump();
+    expect(tester.widget<ChoiceChip>(secondGlove).selected, isTrue);
+
+    final recover =
+        find.widgetWithText(OutlinedButton, 'Recover IMU stall (0x09)');
+    final reset = find.widgetWithText(OutlinedButton, 'Reset DMP FIFO (0x06)');
+    await tester.scrollUntilVisible(recover, 300,
+        scrollable: find.byType(Scrollable).first);
+    await tester.pumpAndSettle();
+    expect(
+        find.text('Commands control the main glove (Host).'), findsOneWidget);
+
+    final priorWrites = ble.writes.length;
+    const hostControl = (
+      _deviceId,
+      BleUuids.deviceStatusService,
+      BleUuids.controlChar,
+      BleOutputProperty.withResponse,
+    );
+    await tester.tap(recover);
+    await tester.pumpAndSettle();
+    expect(ble.writes.skip(priorWrites), [
+      [0x09]
+    ]);
+    expect(ble.lastWriteDestination, hostControl);
+    const recoverAcknowledgement =
+        'Host IMU stall recovery request acknowledged';
+    expect(find.text(recoverAcknowledgement), findsOneWidget);
+
+    await tester.pump(const Duration(seconds: 1));
+    await tester.pumpAndSettle();
+    await tester.tap(reset);
+    await tester.pumpAndSettle();
+    expect(ble.writes.skip(priorWrites), [
+      [0x09],
+      [0x06]
+    ]);
+    expect(ble.lastWriteDestination, hostControl);
+    expect(
+        find.text('Host DMP FIFO reset request acknowledged'), findsOneWidget);
+
+    await tester.pump(const Duration(seconds: 1));
+    await tester.pumpAndSettle();
+    ble.rejectImuStallRecovery = true;
+    await tester.tap(recover);
+    await tester.pumpAndSettle();
+    expect(ble.writes.skip(priorWrites), [
+      [0x09],
+      [0x06],
+      [0x09]
+    ]);
+    expect(find.textContaining('Unsupported command'), findsOneWidget);
+    expect(find.text(recoverAcknowledgement), findsNothing);
   });
 
   testWidgets('ADC rate is separate from the IMU and restores on reconnect',

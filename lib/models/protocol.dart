@@ -582,11 +582,18 @@ class PowerOffCommand extends BleControlCommand {
   Uint8List serialize() => Uint8List.fromList([0x05, 0xA5, 0x5A]);
 }
 
-class SensorRecoveryCommand extends BleControlCommand {
+class ResetImuFifoCommand extends BleControlCommand {
   @override
-  String get name => "Request Sensor Recovery";
+  String get name => 'Request DMP FIFO Reset';
   @override
   Uint8List serialize() => Uint8List.fromList([0x06]);
+}
+
+class RecoverImuStallCommand extends BleControlCommand {
+  @override
+  String get name => 'Request IMU Stall Recovery';
+  @override
+  Uint8List serialize() => Uint8List.fromList([0x09]);
 }
 
 bool _validPresence(int mask) => mask >= 1 && mask <= 3;

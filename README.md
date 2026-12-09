@@ -35,6 +35,9 @@ App **2.0.0+9** receives both gloves through one firmware 2.0.0 Host
 connection. The dashboard glove picker selects the glove for live plots and
 analysis. Each glove retains its own samples, status and device clock.
 
+App **2.0.1+10** adds **Recover IMU stall** for firmware 2.0.1 and keeps
+**Reset DMP FIFO** as a separate action.
+
 ## Run the app
 
 You need a BLE-capable host and a powered sensor running firmware that implements
@@ -100,7 +103,7 @@ ATT MTU, and drop and recovery counters. Enable **Device status** under
 | **Raw ICM-20948 Data** | Inspect the latest accelerometer values in g and gyroscope values in °/s, plus their raw counts. Full Raw v1 and batched v3 packets also carry magnetometer and temperature counts. |
 | **Raw data visualization** | Select multiple signals to plot, set the **Chart time window**, and choose how much raw data the **IMU history buffer** retains (1–60 minutes, default 10 minutes). |
 | **ADC auxiliary** | Enable **Auxiliary sensor** under **BLE subscriptions** and select any of the eight channels. The chart shares the raw IMU time window. The buffer is measured in samples (default 6,000). Legacy AUX v1 requires ATT MTU ≥25; v3 supports application fragmentation at smaller MTUs. |
-| **Control Commands** | Set the IMU or ADC sample rate (1–200 Hz) or status update period (250–5,000 ms). You can also enable **Slow/Debug Mode**, request **Reinit IMU**, or confirm **Power Off**. |
+| **Control Commands** | Set sample rates and status period, enable **Slow/Debug Mode**, request **Recover IMU stall** or **Reset DMP FIFO**, or confirm **Power Off**. |
 
 The IMU rate control sends command `01` and defaults to 45 Hz. The ADC rate
 control sends command `08` and requires firmware 1.4.1 or later with AUX ADC

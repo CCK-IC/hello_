@@ -215,7 +215,8 @@ class _ControlPanelState extends State<ControlPanel> {
   }
 
   void _send(BleControlCommand cmd,
-      {void Function(Object? error)? onComplete}) async {
+      {void Function(Object? error)? onComplete,
+      String? acknowledgement}) async {
     if (_sending) return;
     // Another slider may be in the middle of a drag when a command starts.
     // Discard that unsent preview before disabling the controls.
@@ -248,7 +249,7 @@ class _ControlPanelState extends State<ControlPanel> {
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
-            content: Text("Sent: ${cmd.name}"),
+            content: Text(acknowledgement ?? "Sent: ${cmd.name}"),
             duration: const Duration(seconds: 1)),
       );
     } catch (e) {
@@ -472,7 +473,7 @@ class _ControlPanelState extends State<ControlPanel> {
           child: Text(text, style: style),
         );
 
-    return Card(
+    final card = Card(
       color: colors.surfaceContainerLow,
       child: Padding(
         padding: const EdgeInsets.all(16),
@@ -481,7 +482,7 @@ class _ControlPanelState extends State<ControlPanel> {
           children: [
             heading('Control Commands', theme.textTheme.titleLarge),
             if (widget.mainGloveOnly)
-              const Text('Commands control the main glove.'),
+              const Text('Commands control the main glove (Host).'),
             const SizedBox(height: 12),
             heading('Stream settings', theme.textTheme.titleMedium),
             const SizedBox(height: 8),
@@ -537,10 +538,27 @@ class _ControlPanelState extends State<ControlPanel> {
               children: [
                 OutlinedButton.icon(
                   style: actionStyle,
+                  icon: const Icon(Icons.build_outlined),
+                  label: const Text('Recover IMU stall (0x09)'),
+                  onPressed: _sending
+                      ? null
+                      : () => _send(
+                            RecoverImuStallCommand(),
+                            acknowledgement:
+                                'Host IMU stall recovery request acknowledged',
+                          ),
+                ),
+                OutlinedButton.icon(
+                  style: actionStyle,
                   icon: const Icon(Icons.refresh),
-                  label: const Text('Reinit IMU (0x06)'),
-                  onPressed:
-                      _sending ? null : () => _send(SensorRecoveryCommand()),
+                  label: const Text('Reset DMP FIFO (0x06)'),
+                  onPressed: _sending
+                      ? null
+                      : () => _send(
+                            ResetImuFifoCommand(),
+                            acknowledgement:
+                                'Host DMP FIFO reset request acknowledged',
+                          ),
                 ),
                 OutlinedButton.icon(
                   style: actionStyle.merge(
@@ -588,6 +606,11 @@ class _ControlPanelState extends State<ControlPanel> {
           ],
         ),
       ),
+    );
+    return LayoutBuilder(
+      builder: (context, constraints) => constraints.hasBoundedHeight
+          ? SingleChildScrollView(child: card)
+          : card,
     );
   }
 }
