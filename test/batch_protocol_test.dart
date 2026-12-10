@@ -286,6 +286,7 @@ void main() {
     final statuses = DeviceStatus.decodeAll(frame)!;
     expect(statuses.map((s) => s.gloveId), [0, 1]);
     expect(statuses.map((s) => s.adcNotificationRate), [0, 1234]);
+    expect(statuses.map((s) => s.rssiDbm), [null, null]);
     expect(statuses.map((s) => s.notificationRate), [50, 50]);
     expect(statuses.map((s) => s.lastError), [-12345, -12345]);
     expect(DeviceStatus.decode(frame)!.adcNotificationRate, 0);
@@ -331,6 +332,62 @@ void main() {
     final badPeer = statusFrame(mask: 3)..[56 + 22] = 0;
     expect(DeviceStatus.decodeAll(badPeer), isNull);
     expect(DeviceStatus.decode(badPeer), isNull);
+  });
+
+  test('status v3 decodes separate signed RSSI values after the ADC rates', () {
+    final adcFrame = statusFrame(mask: 3, adcNotificationRates: {0: 0, 1: 45});
+    final frame = Uint8List.fromList([...adcFrame, 0xc6, 0xb8]);
+    final statuses = DeviceStatus.decodeAll(frame)!;
+    expect(statuses.map((status) => status.gloveId), [0, 1]);
+    expect(statuses.map((status) => status.rssiDbm), [-58, -72]);
+    expect(statuses.map((status) => status.adcNotificationRate), [0, 45]);
+    expect(statuses.map((status) => status.featureFlags), [7, 7]);
+    expect(DeviceStatus.decode(frame)!.rssiDbm, -58);
+  });
+
+  test('status v3 decodes RSSI bounds, unknown, and absent slots', () {
+    final bounds = statusFrame(mask: 3, rssiDbm: {0: -127, 1: 20});
+    expect(DeviceStatus.decodeAll(bounds)!.map((status) => status.rssiDbm),
+        [-127, 20]);
+    final unknown =
+        statusFrame(mask: 3, adcNotificationRates: {0: 7}, rssiDbm: {0: 0});
+    final statuses = DeviceStatus.decodeAll(unknown)!;
+    expect(statuses.map((status) => status.rssiDbm), [0, null]);
+    expect(statuses.map((status) => status.adcNotificationRate), [7, null]);
+    expect(statuses.map((status) => status.featureFlags), [7, 3]);
+    final absent = statusFrame(mask: 2, rssiDbm: {1: -65});
+    final peer = DeviceStatus.decodeAll(absent)!.single;
+    expect(peer.gloveId, 1);
+    expect(peer.rssiDbm, -65);
+    expect(DeviceStatus.decode(absent), isNull);
+    expect(DeviceStatus.decode(statusFrame())!.rssiDbm, isNull);
+  });
+
+  test('status v3 rejects malformed RSSI extensions atomically', () {
+    final paired = statusFrame(mask: 3, rssiDbm: {0: -58, 1: -72});
+    for (final slotOffset in [112, 113]) {
+      for (final invalidRssi in [21, 126, 0x80]) {
+        final invalid = Uint8List.fromList(paired)..[slotOffset] = invalidRssi;
+        expect(DeviceStatus.decodeAll(invalid), isNull);
+        expect(DeviceStatus.decode(invalid), isNull);
+      }
+    }
+    final localOnly = statusFrame(adcNotificationRates: {0: 42}, rssiDbm: {});
+    final peerOnly = statusFrame(mask: 2, rssiDbm: {});
+    for (final invalid in [
+      Uint8List.sublistView(localOnly, 0, 113),
+      Uint8List.fromList([...localOnly, 0]),
+      Uint8List.fromList(localOnly)..[113] = 127,
+      Uint8List.fromList(peerOnly)..[112] = 0xc6,
+      Uint8List.fromList(paired)..[110] = 1,
+      Uint8List.fromList(paired)..[78] = 11,
+    ]) {
+      expect(DeviceStatus.decodeAll(invalid), isNull);
+    }
+  });
+
+  test('the RSSI status opt-in is a one-byte control command', () {
+    expect(EnableRssiStatusCommand().serialize(), [0x0a]);
   });
 
   test('legacy raw v1/v2 and status remain normalized singleton decoders', () {
@@ -383,6 +440,8 @@ void main() {
     expect(DeviceStatus.decode(status2)!.bufferDroppedSamples, 0);
     expect(DeviceStatus.decode(status1)!.adcNotificationRate, isNull);
     expect(DeviceStatus.decode(status2)!.adcNotificationRate, isNull);
+    expect(DeviceStatus.decode(status1)!.rssiDbm, isNull);
+    expect(DeviceStatus.decode(status2)!.rssiDbm, isNull);
     expect(DeviceStatus.decode(Uint8List(0)), isNull);
     expect(RawImuSample.decode(Uint8List(0)), isNull);
     expect(RawImuSample.decode(Uint8List(20)..[0] = 9), isNull);

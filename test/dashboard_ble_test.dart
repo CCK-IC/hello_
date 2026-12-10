@@ -25,6 +25,7 @@ class _FakeBlePlatform extends UniversalBlePlatform {
   bool connected = false;
   bool rejectAdcRate = false;
   bool rejectImuStallRecovery = false;
+  bool rejectRssiStatus = false;
   final subscriptions = <String>[];
   final writes = <Uint8List>[];
   (String, String, String, BleOutputProperty)? lastWriteDestination;
@@ -78,7 +79,8 @@ class _FakeBlePlatform extends UniversalBlePlatform {
     lastWriteDestination =
         (deviceId, service, characteristic, bleOutputProperty);
     if ((rejectAdcRate && value.first == 0x08) ||
-        (rejectImuStallRecovery && value.first == 0x09)) {
+        (rejectImuStallRecovery && value.first == 0x09) ||
+        (rejectRssiStatus && value.first == 0x0a)) {
       throw StateError('Unsupported command');
     }
   }
@@ -211,6 +213,29 @@ void main() {
   test('IMU actions encode distinct single-byte control commands', () {
     expect(RecoverImuStallCommand().serialize(), [0x09]);
     expect(ResetImuFifoCommand().serialize(), [0x06]);
+  });
+
+  testWidgets('legacy status survives RSSI opt-in rejection and reconnect',
+      (tester) async {
+    final ble = _FakeBlePlatform(
+      scanResult: BleDevice(deviceId: _deviceId, name: _deviceName),
+    )..rejectRssiStatus = true;
+    await _connectDashboard(tester, ble);
+    Iterable<Uint8List> rssiWrites() =>
+        ble.writes.where((value) => value.first == 0x0a);
+    expect(rssiWrites().single, [0x0a]);
+    expect(find.byTooltip('Disconnect sensor'), findsOneWidget);
+    _emit(ble, BleUuids.statusChar, statusFrame(adcNotificationRates: {0: 25}));
+    await tester.pump(const Duration(milliseconds: 50));
+    expect(find.text('87%'), findsOneWidget);
+    expect(find.byIcon(Icons.signal_cellular_off), findsOneWidget);
+
+    await tester.tap(find.byTooltip('Disconnect sensor'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('CONNECT'));
+    await tester.pumpAndSettle();
+    expect(rssiWrites(), hasLength(2));
+    await tester.pumpWidget(const SizedBox.shrink());
   });
 
   testWidgets('IMU actions write to the Host with the second glove selected',
@@ -797,9 +822,12 @@ void main() {
     final bar = find.byType(DeviceStatusTopBar);
     final peer = find.widgetWithText(ChoiceChip, 'Second glove');
     DeviceStatusSnapshot status() =>
-        tester.widget<DeviceStatusTopBar>(bar).listenable.value;
+        tester.widget<DeviceStatusTopBar>(bar).listenable.value.host;
     Uint8List pairedStatus(int peerUptime) {
-      final frame = statusFrame(mask: 3, adcNotificationRates: {0: 60, 1: 17});
+      final frame = statusFrame(
+          mask: 3,
+          adcNotificationRates: {0: 60, 1: 17},
+          rssiDbm: {0: -55, 1: -84});
       ByteData.sublistView(frame)
         ..setUint32(4 + 52, peerUptime, Endian.little)
         ..setUint8(4 + 52 + 16, 38);
@@ -826,6 +854,7 @@ void main() {
     final mainSession =
         mainPoints.singleWhere((p) => p.sample.sequence == 100).sessionId;
     expect(status().telemetry?.batteryPercent, 87);
+    expect(status().telemetry?.rssiDbm, -55);
     expect(status().imuSampleRateHz, 50);
     expect(status().adcSampleRateHz, 100);
     expect(tester.widget<AdcChart>(adc).history.map((p) => p.sample.gloveId),
@@ -844,9 +873,17 @@ void main() {
     expect(tester.widget<AdcChart>(adc).history.map((p) => p.sample.gloveId),
         [1, 1]);
     expect(find.text('CH1: 1100'), findsOneWidget);
-    expect(status().telemetry?.batteryPercent, 38);
-    expect(status().telemetry?.adcNotificationRate, 17);
-    expect(status().imuSampleRateHz, 25);
+    expect(status().telemetry?.batteryPercent, 87);
+    final slave =
+        tester.widget<DeviceStatusTopBar>(bar).listenable.value.slave!;
+    expect(slave.telemetry?.batteryPercent, 38);
+    expect(slave.telemetry?.rssiDbm, -84);
+    expect(slave.telemetry?.adcNotificationRate, 17);
+    expect(slave.imuSampleRateHz, 25);
+    expect(
+        find.descendant(of: bar, matching: find.text('38%')), findsOneWidget);
+    expect(
+        find.descendant(of: bar, matching: find.text('87%')), findsOneWidget);
 
     _emit(ble, BleUuids.statusChar, statusFrame());
     _emit(ble, BleUuids.rawImuChar,
@@ -964,7 +1001,7 @@ void main() {
 
     final bar = find.byType(DeviceStatusTopBar);
     DeviceStatusSnapshot snapshot() =>
-        tester.widget<DeviceStatusTopBar>(bar).listenable.value;
+        tester.widget<DeviceStatusTopBar>(bar).listenable.value.host;
     Finder reading(String value) =>
         find.descendant(of: bar, matching: find.text(value));
     expect(snapshot().connection, DeviceStatusConnection.connected);
@@ -993,11 +1030,13 @@ void main() {
     await tester.pumpAndSettle();
     expect(reading('87%'), findsOneWidget);
     expect(reading('25 pkt/s'), findsOneWidget);
-    final updated = statusFrame(adcNotificationRates: {0: 0})..[4 + 16] = 12;
+    final updated = statusFrame(adcNotificationRates: {0: 0}, rssiDbm: {0: -65})
+      ..[4 + 16] = 12;
     _emit(ble, BleUuids.statusChar, updated);
     await tester.pump(const Duration(milliseconds: 50));
     expect(reading('12%'), findsOneWidget);
     expect(reading('0 pkt/s'), findsOneWidget);
+    expect(reading('-65 dBm'), findsOneWidget);
 
     await tester.pageBack();
     await tester.pumpAndSettle();
@@ -1006,6 +1045,7 @@ void main() {
     expect(snapshot().statusEnabled, isFalse);
     expect(snapshot().telemetry, isNull);
     expect(reading('12%'), findsNothing);
+    expect(reading('-65 dBm'), findsNothing);
     expect(reading('45 Hz'), findsOneWidget);
 
     await tester.tap(find.byTooltip('Analyze IMU data'));
@@ -1032,6 +1072,7 @@ void main() {
         .widget<DeviceStatusTopBar>(find.byType(DeviceStatusTopBar))
         .listenable
         .value
+        .host
         .telemetry;
     _emit(ble, BleUuids.rawImuChar, raw.first);
     _emit(ble, BleUuids.auxiliaryChar, aux.first);
@@ -1320,11 +1361,27 @@ void main() {
     final status = tester
         .widget<DeviceStatusTopBar>(find.byType(DeviceStatusTopBar))
         .listenable
-        .value;
+        .value
+        .slave!;
     expect(status.statusEnabled, isFalse);
     expect(status.imuSampleRateHz, 25);
     expect(status.adcSampleRateHz, 25);
     expect(find.text('CH1: 1000'), findsOneWidget);
+    Iterable<Uint8List> rssiWrites() =>
+        ble.writes.where((value) => value.first == 0x0a);
+    expect(rssiWrites(), isEmpty);
+    await _toggle(tester, 'Device status');
+    expect(rssiWrites().single, [0x0a]);
+    _emit(ble, BleUuids.statusChar,
+        statusFrame(mask: 3, rssiDbm: {0: -53, 1: -81}));
+    await tester.pump(const Duration(milliseconds: 50));
+    expect(find.text('-53 dBm'), findsOneWidget);
+    expect(find.text('-81 dBm'), findsOneWidget);
+    await _toggle(tester, 'Device status');
+    expect(find.text('-53 dBm'), findsNothing);
+    expect(find.text('-81 dBm'), findsNothing);
+    await _toggle(tester, 'Device status');
+    expect(rssiWrites(), hasLength(1));
     await tester.pumpWidget(const SizedBox.shrink());
     expect(tester.takeException(), isNull);
   }, variant: TargetPlatformVariant.only(TargetPlatform.windows));

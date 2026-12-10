@@ -54,7 +54,7 @@ class ImuAnalysisPage extends StatefulWidget {
 
   /// Pass the same instance when opening a new route to retain its settings.
   final ImuAnalysisSettings? settings;
-  final ValueListenable<DeviceStatusSnapshot>? deviceStatus;
+  final ValueListenable<GloveStatusSnapshot>? deviceStatus;
   final String? gloveLabel;
   final int? gloveSlot;
   final String? deviceId;

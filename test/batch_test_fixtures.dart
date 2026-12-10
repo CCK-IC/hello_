@@ -59,8 +59,14 @@ Uint8List sensorFrame(
 }
 
 Uint8List statusFrame(
-    {int mask = 1, Map<int, int> adcNotificationRates = const {}}) {
-  final d = ByteData(adcNotificationRates.isEmpty ? 108 : 112);
+    {int mask = 1,
+    Map<int, int> adcNotificationRates = const {},
+    Map<int, int?>? rssiDbm}) {
+  final d = ByteData(rssiDbm != null
+      ? 114
+      : adcNotificationRates.isEmpty
+          ? 108
+          : 112);
   d.setUint8(0, 3);
   d.setUint8(1, 4);
   d.setUint8(2, mask);
@@ -87,6 +93,7 @@ Uint8List statusFrame(
     final adcRate = adcNotificationRates[glove];
     d.setUint16(o + 22, adcRate == null ? 3 : 7, Endian.little);
     if (adcRate != null) d.setUint16(108 + glove * 2, adcRate, Endian.little);
+    if (rssiDbm != null) d.setInt8(112 + glove, rssiDbm[glove] ?? 127);
     for (final entry in {
       24: 123456,
       28: 123,

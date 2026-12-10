@@ -6,6 +6,20 @@ file through the repository's normal Git workflow so other checkouts receive it.
 
 The app and sensor firmware are separate repositories. Mac and Windows also use separate checkouts: verify each checkout's repository, branch, commits, and local changes before transferring work. A commit in one checkout does not automatically update another.
 
+## Glove status and RSSI, app 2.1.0+11
+
+- The dashboard and analysis top bars show both connected gloves in a relay
+  session. The glove picker continues to select the plotted data. Device
+  Details uses fixed columns for live status.
+- App 2.1.0 requests the RSSI status extension when status notifications are
+  enabled. The Host icon shows the app link and the Slave icon shows the
+  inter-glove link. Older firmware continues to supply legacy status fields.
+  On Windows, turn on **Status** in Stream Settings to see these readings.
+  [Status packet layout](docs/BATCH_PROTOCOL_V3.md#status-frame-kind4)
+- All 181 Flutter tests passed, and 7 of them also passed in Chrome.
+  Static analysis and the web release build passed. The BLE tests use
+  simulated devices.
+
 ## IMU recovery actions, app 2.0.1+10
 
 - **Recover IMU stall** sends `0x09`, which schedules sensor reconfiguration on

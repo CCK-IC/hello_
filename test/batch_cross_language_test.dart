@@ -97,6 +97,7 @@ void main() {
             expect(s.actualSensorRate, e['actualRateHz']);
             expect(s.notificationRate, e['notificationRateHz']);
             expect(s.adcNotificationRate, e['adcNotificationRateHz']);
+            expect(s.rssiDbm, e['bleRssiDbm']);
             expect(s.batteryMilliVolts, e['batteryMv']);
             expect(s.attMtu, e['mtu']);
             expect(s.boardId, e['boardId']);

@@ -83,13 +83,31 @@ The original slot fields retain their offsets.
 |---|---|---|
 | 108 | u16 | Slot 0 ADC notification packets per second |
 | 110 | u16 | Slot 1 ADC notification packets per second |
+| 112 | i8 | Slot 0 RSSI in dBm |
+| 113 | i8 | Slot 1 RSSI in dBm |
 
-For a 108-byte frame, each present slot has flags `0x0003`. In a 112-byte
-frame, a present slot with flags `0x0007` reports a rate, including a genuine
-zero. A present slot with flags `0x0003` has an unavailable rate and its appended
-value is zero. At least one present slot reports the rate in a 112-byte frame.
-The notification rate counts successful AUX notification submissions,
-including fragments. A notification can carry multiple ADC samples.
+For a 108-byte frame, each present slot has flags `0x0003`. In 112- and
+114-byte frames, a present slot with flags `0x0007` reports an ADC notification
+rate, including a genuine zero. A present slot with flags `0x0003` has an
+unavailable rate and its appended value is zero. At least one present slot
+reports the rate in frames with the ADC extension. The notification rate
+counts successful AUX notification submissions, including fragments. A
+notification can carry multiple ADC samples.
+
+Firmware 2.1.0 adds the 114-byte format. Each present slot reports a signed
+RSSI from −127 to +20 dBm or `0x7F` when unavailable. An absent slot has a zero
+RSSI byte. Slot 0 in a Host snapshot measures the app-to-Host link at the Host.
+Slot 1 measures the Host-to-Slave link at the Slave.
+[Bluetooth Core Specification, HCI §7.5.4](https://www.bluetooth.com/wp-content/uploads/Files/Specification/HTML/Core-61/out/en/host-controller-interface/host-controller-interface-functional-specification.html)
+
+A central opts into the RSSI extension by writing the one-byte command
+`0A` to Control. Acknowledgement enables the extension for status reads and
+notifications on that connection. A reconnect starts in the 112-byte format.
+A 2.1.0 Host requests the extension from its Slave as well. Host-to-Slave
+diagnostics carry 114 bytes after acknowledgement when ATT MTU is at least
+117. The 112-byte write is used when it is the supported format or is the
+largest format that fits. Legacy peer status still supplies the existing
+fields.
 
 Standard Bluetooth Battery Level (0x2A19) remains its specified one-byte value;
 battery measurements are also present in the paired v3 status snapshot.

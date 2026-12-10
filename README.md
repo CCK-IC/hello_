@@ -38,6 +38,10 @@ analysis. Each glove retains its own samples, status and device clock.
 App **2.0.1+10** adds **Recover IMU stall** for firmware 2.0.1 and keeps
 **Reset DMP FIFO** as a separate action.
 
+App **2.1.0+11** shows Host and Slave battery and signal together in the top
+bar. With firmware 2.1.0, the signal bars show the app-to-Host and
+Host-to-Slave links. Device Details keeps live values aligned as they update.
+
 ## Run the app
 
 You need a BLE-capable host and a powered sensor running firmware that implements

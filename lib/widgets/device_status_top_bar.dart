@@ -5,7 +5,7 @@ import 'package:flutter/material.dart';
 
 import '../models/protocol.dart';
 
-enum DeviceStatusConnection { disconnected, connecting, connected }
+enum DeviceStatusConnection { disconnected, waiting, connecting, connected }
 
 typedef DeviceStatusSnapshot = ({
   DeviceStatusConnection connection,
@@ -19,6 +19,23 @@ typedef DeviceStatusSnapshot = ({
   bool rawStalled,
 });
 
+const DeviceStatusSnapshot disconnectedDeviceStatus = (
+  connection: DeviceStatusConnection.disconnected,
+  deviceName: null,
+  telemetry: null,
+  imuSampleRateHz: null,
+  adcSampleRateHz: null,
+  statusEnabled: false,
+  rawEnabled: false,
+  adcEnabled: false,
+  rawStalled: false,
+);
+
+typedef GloveStatusSnapshot = ({
+  DeviceStatusSnapshot host,
+  DeviceStatusSnapshot? slave,
+});
+
 /// Live device and stream status for an [AppBar.bottom].
 class DeviceStatusTopBar extends StatelessWidget
     implements PreferredSizeWidget {
@@ -28,7 +45,7 @@ class DeviceStatusTopBar extends StatelessWidget
     required this.textScaler,
   });
 
-  final ValueListenable<DeviceStatusSnapshot> listenable;
+  final ValueListenable<GloveStatusSnapshot> listenable;
 
   /// Use the same scaler as the surrounding [MediaQuery].
   final TextScaler textScaler;
@@ -45,7 +62,7 @@ class DeviceStatusTopBar extends StatelessWidget
 
   @override
   Size get preferredSize =>
-      Size.fromHeight(_headerHeight + 3 * _metricHeight + 5);
+      Size.fromHeight(_headerHeight + 4 * _metricHeight + 5);
 
   void _showDetails(BuildContext context) {
     showDialog<void>(
@@ -64,6 +81,7 @@ class DeviceStatusTopBar extends StatelessWidget
       fontSize: _metricSize,
       height: _lineHeight,
       letterSpacing: 0,
+      fontFeatures: const [FontFeature.tabularFigures()],
     );
     final headerStyle = metricStyle.copyWith(
         fontSize: _headerSize, fontWeight: FontWeight.w600);
@@ -80,65 +98,70 @@ class DeviceStatusTopBar extends StatelessWidget
           padding: const EdgeInsets.fromLTRB(8, 0, 8, 4),
           alignment: Alignment.center,
           child: ConstrainedBox(
-            constraints: const BoxConstraints(maxWidth: 520),
+            constraints: BoxConstraints(
+                maxWidth: listenable.value.slave == null ? 520 : 1040),
             child: DefaultTextStyle(
               style: metricStyle,
-              child: ValueListenableBuilder<DeviceStatusSnapshot>(
+              child: ValueListenableBuilder<GloveStatusSnapshot>(
                 valueListenable: listenable,
-                builder: (context, snapshot, detailsButton) => Column(
-                  children: [
-                    SizedBox(
-                      height: _headerHeight,
-                      child: Row(
-                        children: [
-                          Expanded(
-                            child: DefaultTextStyle(
-                              style: headerStyle,
-                              child: _Reading(
-                                label: 'Bluetooth',
-                                text: snapshot.connectionTitle,
-                                spokenValue: snapshot.connectionDescription,
-                                liveRegion: true,
-                                icon: switch (snapshot.connection) {
-                                  DeviceStatusConnection.disconnected =>
-                                    Icons.bluetooth_disabled,
-                                  DeviceStatusConnection.connecting =>
-                                    Icons.bluetooth_searching,
-                                  DeviceStatusConnection.connected =>
-                                    Icons.bluetooth_connected,
-                                },
-                                iconColor: snapshot.isConnected
-                                    ? colors.primary
-                                    : colors.onSurfaceVariant,
+                builder: (context, gloves, detailsButton) {
+                  final snapshot = gloves.host;
+                  final slave = gloves.slave;
+                  final sections = [
+                    _GloveReadings(
+                        snapshot: snapshot,
+                        role: slave == null ? null : 'Host',
+                        lineHeight: _metricHeight),
+                    if (slave != null)
+                      _GloveReadings(
+                          snapshot: slave,
+                          role: 'Slave',
+                          lineHeight: _metricHeight),
+                  ];
+                  return Column(
+                    children: [
+                      SizedBox(
+                        height: _headerHeight,
+                        child: Row(
+                          children: [
+                            Expanded(
+                              child: DefaultTextStyle(
+                                style: headerStyle,
+                                child: _Reading(
+                                  label: 'Bluetooth',
+                                  text: snapshot.connectionTitle,
+                                  spokenValue: snapshot.connectionDescription,
+                                  liveRegion: true,
+                                  icon: switch (snapshot.connection) {
+                                    DeviceStatusConnection.disconnected =>
+                                      Icons.bluetooth_disabled,
+                                    DeviceStatusConnection.connecting ||
+                                    DeviceStatusConnection.waiting =>
+                                      Icons.bluetooth_searching,
+                                    DeviceStatusConnection.connected =>
+                                      Icons.bluetooth_connected,
+                                  },
+                                  iconColor: snapshot.isConnected
+                                      ? colors.primary
+                                      : colors.onSurfaceVariant,
+                                ),
                               ),
                             ),
-                          ),
-                          detailsButton!,
-                        ],
-                      ),
-                    ),
-                    SizedBox(
-                      height: _metricHeight,
-                      child: _DeviceSummary(snapshot: snapshot),
-                    ),
-                    for (final stream in ['IMU', 'ADC'])
-                      SizedBox(
-                        height: _metricHeight,
-                        child: _RateRow(
-                          stream: stream,
-                          labelWidth: textScaler.scale(_metricSize) * 2.25,
-                          sampleRate: stream == 'IMU'
-                              ? snapshot.imuRate
-                              : snapshot.adcRate,
-                          notificationRate: stream == 'IMU'
-                              ? snapshot.status?.notificationRate
-                              : snapshot.status?.adcNotificationRate,
-                          sampleUnavailable: snapshot.sampleUnavailable(stream),
-                          notificationUnavailable: snapshot.statusMessage,
+                            detailsButton!,
+                          ],
                         ),
                       ),
-                  ],
-                ),
+                      if (slave != null)
+                        Row(children: [
+                          Expanded(child: sections.first),
+                          const SizedBox(width: 16),
+                          Expanded(child: sections.last),
+                        ])
+                      else
+                        ...sections,
+                    ],
+                  );
+                },
                 child: Tooltip(
                   message: 'Device status details',
                   excludeFromSemantics: true,
@@ -170,6 +193,7 @@ extension on DeviceStatusSnapshot {
   String get connectionLabel => switch (connection) {
         DeviceStatusConnection.disconnected => 'Disconnected',
         DeviceStatusConnection.connecting => 'Connecting',
+        DeviceStatusConnection.waiting => 'Waiting for Slave',
         DeviceStatusConnection.connected => 'Connected',
       };
 
@@ -221,64 +245,126 @@ extension on DeviceStatusSnapshot {
   }
 }
 
-class _DeviceSummary extends StatelessWidget {
-  const _DeviceSummary({required this.snapshot});
+class _GloveReadings extends StatelessWidget {
+  const _GloveReadings({
+    required this.snapshot,
+    required this.role,
+    required this.lineHeight,
+  });
 
   final DeviceStatusSnapshot snapshot;
+  final String? role;
+  final double lineHeight;
 
   @override
   Widget build(BuildContext context) {
     final status = snapshot.status;
     final battery = status?.batteryPercent;
+    final rssi = status?.rssiDbm;
     final colors = Theme.of(context).colorScheme;
-    final stalled =
-        snapshot.isConnected && snapshot.rawEnabled && snapshot.rawStalled;
-
-    return Row(
-      children: [
+    final prefix = role == null ? '' : '$role ';
+    final link = switch (role) {
+      'Host' => 'Computer–Host',
+      'Slave' => 'Host–Slave relay',
+      _ => 'Computer–glove',
+    };
+    return Semantics(
+      container: true,
+      explicitChildNodes: true,
+      child: Column(children: [
         SizedBox(
-          width: 22 + MediaQuery.textScalerOf(context).scale(12) * 3,
-          child: _Reading(
-            label: 'Battery',
-            text: battery == null ? '—' : '$battery%',
-            spokenValue:
-                battery == null ? snapshot.statusMessage : '$battery percent',
-            icon: switch (battery) {
-              null => Icons.battery_unknown,
-              0 => Icons.battery_0_bar,
-              <= 15 => Icons.battery_1_bar,
-              <= 30 => Icons.battery_2_bar,
-              <= 45 => Icons.battery_3_bar,
-              <= 60 => Icons.battery_4_bar,
-              <= 75 => Icons.battery_5_bar,
-              <= 90 => Icons.battery_6_bar,
-              _ => Icons.battery_full,
-            },
-            iconColor: battery != null && battery <= 15 ? colors.error : null,
-          ),
+          height: lineHeight,
+          child: Row(children: [
+            if (role != null) ...[
+              Text(role!, style: const TextStyle(fontWeight: FontWeight.bold)),
+              const SizedBox(width: 8),
+            ],
+            Expanded(
+              child: _Reading(
+                label: '${prefix}IMU state',
+                text: status != null
+                    ? 'IMU ${status.imuStateString.toLowerCase()}'
+                    : snapshot.isConnected || role != null
+                        ? snapshot.statusMessage
+                        : 'IMU —',
+              ),
+            ),
+            if (snapshot.isConnected &&
+                snapshot.rawEnabled &&
+                snapshot.rawStalled)
+              _Reading(
+                label: '${prefix}Raw IMU stream stalled',
+                icon: Icons.warning_amber_rounded,
+                iconColor: colors.error,
+              ),
+          ]),
         ),
-        const SizedBox(width: 12),
-        if (status == null && snapshot.isConnected)
-          Expanded(
-            child: Text(snapshot.statusMessage!,
-                maxLines: 1, overflow: TextOverflow.ellipsis),
-          )
-        else
-          Expanded(
-            child: _Reading(
-              label: 'IMU state',
-              text: 'IMU ${status?.imuStateString.toLowerCase() ?? '—'}',
-              spokenValue: status?.imuStateString.toLowerCase() ??
-                  snapshot.connectionLabel,
+        SizedBox(
+          height: lineHeight,
+          child: LayoutBuilder(builder: (context, constraints) {
+            final scale = MediaQuery.textScalerOf(context).scale(12);
+            final signalTextFits = constraints.maxWidth >= 48 + scale * 7.8;
+            return Row(children: [
+              SizedBox(
+                width: math.min(
+                    math.max(0, constraints.maxWidth - 22), 26 + scale * 3),
+                child: _Reading(
+                  label: '${prefix}Battery',
+                  text: battery == null ? '—' : '$battery%',
+                  spokenValue: battery == null
+                      ? snapshot.statusMessage
+                      : '$battery percent',
+                  icon: switch (battery) {
+                    null => Icons.battery_unknown,
+                    0 => Icons.battery_0_bar,
+                    <= 15 => Icons.battery_1_bar,
+                    <= 30 => Icons.battery_2_bar,
+                    <= 45 => Icons.battery_3_bar,
+                    <= 60 => Icons.battery_4_bar,
+                    <= 75 => Icons.battery_5_bar,
+                    <= 90 => Icons.battery_6_bar,
+                    _ => Icons.battery_full,
+                  },
+                  iconColor:
+                      battery != null && battery <= 15 ? colors.error : null,
+                ),
+              ),
+              Expanded(
+                child: _Reading(
+                  label: '$link RSSI',
+                  text: signalTextFits
+                      ? (rssi == null ? '— dBm' : '$rssi dBm')
+                      : null,
+                  spokenValue: rssi == null
+                      ? snapshot.statusMessage ?? 'Unavailable'
+                      : '$rssi dBm',
+                  icon: switch (rssi) {
+                    null => Icons.signal_cellular_off,
+                    >= -60 => Icons.signal_cellular_alt,
+                    >= -75 => Icons.signal_cellular_alt_2_bar,
+                    _ => Icons.signal_cellular_alt_1_bar,
+                  },
+                ),
+              ),
+            ]);
+          }),
+        ),
+        for (final stream in ['IMU', 'ADC'])
+          SizedBox(
+            height: lineHeight,
+            child: _RateRow(
+              stream: stream,
+              prefix: prefix,
+              labelWidth: MediaQuery.textScalerOf(context).scale(12) * 2.25,
+              sampleRate: stream == 'IMU' ? snapshot.imuRate : snapshot.adcRate,
+              notificationRate: stream == 'IMU'
+                  ? status?.notificationRate
+                  : status?.adcNotificationRate,
+              sampleUnavailable: snapshot.sampleUnavailable(stream),
+              notificationUnavailable: snapshot.statusMessage,
             ),
           ),
-        if (stalled)
-          _Reading(
-            label: 'Raw IMU stream stalled',
-            icon: Icons.warning_amber_rounded,
-            iconColor: colors.error,
-          ),
-      ],
+      ]),
     );
   }
 }
@@ -286,6 +372,7 @@ class _DeviceSummary extends StatelessWidget {
 class _RateRow extends StatelessWidget {
   const _RateRow({
     required this.stream,
+    required this.prefix,
     required this.labelWidth,
     required this.sampleRate,
     required this.notificationRate,
@@ -294,6 +381,7 @@ class _RateRow extends StatelessWidget {
   });
 
   final String stream;
+  final String prefix;
   final double labelWidth;
   final int? sampleRate;
   final int? notificationRate;
@@ -318,7 +406,7 @@ class _RateRow extends StatelessWidget {
         Expanded(
           flex: 44,
           child: _Reading(
-            label: '$stream sample rate',
+            label: '$prefix$stream sample rate',
             text: '${sampleRate ?? '—'} Hz',
             spokenValue:
                 sampleRate == null ? sampleUnavailable : '$sampleRate hertz',
@@ -328,7 +416,7 @@ class _RateRow extends StatelessWidget {
         Expanded(
           flex: 56,
           child: _Reading(
-            label: '$stream BLE notification rate',
+            label: '$prefix$stream BLE notification rate',
             text:
                 '${notificationRate ?? (legacyUnavailable ? 'N/A' : '—')} pkt/s',
             spokenValue: notificationRate == null
@@ -392,43 +480,89 @@ class _Reading extends StatelessWidget {
 class _DeviceStatusDetails extends StatelessWidget {
   const _DeviceStatusDetails({required this.listenable});
 
-  final ValueListenable<DeviceStatusSnapshot> listenable;
+  final ValueListenable<GloveStatusSnapshot> listenable;
 
   @override
   Widget build(BuildContext context) {
-    final theme = Theme.of(context);
+    const inset = EdgeInsets.symmetric(horizontal: 16, vertical: 24);
+    const padding = EdgeInsets.fromLTRB(20, 16, 20, 0);
     return AlertDialog(
       title: const Text('Device status details'),
       scrollable: true,
-      insetPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 24),
-      contentPadding: const EdgeInsets.fromLTRB(20, 16, 20, 0),
-      content: SizedBox(
-        width: 360,
-        child: ValueListenableBuilder<DeviceStatusSnapshot>(
-          valueListenable: listenable,
-          builder: (context, snapshot, _) => Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              for (final (label, value) in _readings(snapshot))
-                Padding(
-                  padding: const EdgeInsets.only(bottom: 12),
-                  child: Semantics(
-                    container: true,
-                    excludeSemantics: true,
-                    label: label,
-                    value: value,
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(label, style: theme.textTheme.labelMedium),
-                        Text(value, style: theme.textTheme.bodyMedium),
-                      ],
-                    ),
-                  ),
+      insetPadding: inset,
+      contentPadding: padding,
+      content: ValueListenableBuilder<GloveStatusSnapshot>(
+        valueListenable: listenable,
+        builder: (context, gloves, _) {
+          final slave = gloves.slave;
+          final hostValues = _readings(gloves.host,
+              slave == null ? 'Computer to glove' : 'Computer to Host');
+          final slaveValues =
+              slave == null ? null : _readings(slave, 'Host to Slave');
+          final labels = {...hostValues.keys, ...?slaveValues?.keys};
+          final theme = Theme.of(context);
+          final valueStyle = theme.textTheme.bodyMedium?.copyWith(
+            fontFeatures: const [FontFeature.tabularFigures()],
+          );
+          Widget valueCell(String role, String label, String value) =>
+              Semantics(
+                container: true,
+                excludeSemantics: true,
+                label: '$role$label',
+                value: value,
+                child: Tooltip(
+                  message: value,
+                  excludeFromSemantics: true,
+                  child: Text(value,
+                      style: valueStyle,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis),
                 ),
-            ],
-          ),
-        ),
+              );
+          final preferredWidth = slave == null ? 480.0 : 680.0;
+          final viewportWidth = MediaQuery.sizeOf(context).width -
+              inset.horizontal -
+              padding.horizontal;
+          final minTableWidth = MediaQuery.textScalerOf(context).scale(14) * 17;
+          return SizedBox(
+            width: preferredWidth,
+            child: SingleChildScrollView(
+              scrollDirection: Axis.horizontal,
+              child: SizedBox(
+                width: math.max(
+                    math.min(viewportWidth, preferredWidth), minTableWidth),
+                child: Table(
+                  defaultVerticalAlignment: TableCellVerticalAlignment.middle,
+                  columnWidths: {
+                    0: FlexColumnWidth(slave == null ? 1 : 1.25),
+                    1: const FlexColumnWidth(),
+                    if (slave != null) 2: const FlexColumnWidth(),
+                  },
+                  children: [
+                    if (slave != null)
+                      TableRow(children: [
+                        const SizedBox.shrink(),
+                        Text('Host', style: theme.textTheme.titleSmall),
+                        Text('Slave', style: theme.textTheme.titleSmall),
+                      ]),
+                    for (final label in labels)
+                      TableRow(children: [
+                        Padding(
+                          padding: const EdgeInsets.fromLTRB(0, 6, 10, 6),
+                          child:
+                              Text(label, style: theme.textTheme.labelMedium),
+                        ),
+                        valueCell(slave == null ? '' : 'Host ', label,
+                            hostValues[label] ?? '—'),
+                        if (slaveValues != null)
+                          valueCell('Slave ', label, slaveValues[label] ?? '—'),
+                      ]),
+                  ],
+                ),
+              ),
+            ),
+          );
+        },
       ),
       actions: [
         TextButton(
@@ -442,62 +576,59 @@ class _DeviceStatusDetails extends StatelessWidget {
     );
   }
 
-  List<(String, String)> _readings(DeviceStatusSnapshot snapshot) {
+  Map<String, String> _readings(DeviceStatusSnapshot snapshot, String link) {
     final status = snapshot.status;
     final imuRate = snapshot.imuRate;
     final adcRate = snapshot.adcRate;
+    final rssi = status?.rssiDbm;
     final adcNotificationRate = status?.adcNotificationRate;
-    return [
-      ('Bluetooth', snapshot.connectionDescription),
-      if (snapshot.isConnected) ...[
-        if (snapshot.statusMessage case final message?)
-          ('Device status', message),
-        ('Raw IMU stream', snapshot.rawStreamState),
-        ('ADC stream', snapshot.adcEnabled ? 'Enabled' : 'Disabled'),
-        if (status == null || imuRate != status.actualSensorRate)
-          (
-            'IMU sample rate',
-            imuRate == null ? snapshot.sampleUnavailable('IMU') : '$imuRate Hz'
-          ),
-        (
-          'ADC sample rate',
-          adcRate == null ? snapshot.sampleUnavailable('ADC') : '$adcRate Hz'
-        ),
-      ],
-      if (status != null) ...[
-        ('Board', status.boardName),
-        (
-          'Firmware',
-          status.version == 2 ? 'Unavailable' : status.firmwareVersion
-        ),
-        ('Battery charge', '${status.batteryPercent}%'),
-        ('Battery voltage', '${status.batteryMilliVolts} mV'),
-        ('IMU state', status.imuStateString.toLowerCase()),
-        ('Requested IMU sample rate', '${status.requestedRate} Hz'),
-        ('Device-reported IMU sample rate', '${status.actualSensorRate} Hz'),
-        ('IMU BLE notification rate', '${status.notificationRate} packets/s'),
-        (
-          'ADC BLE notification rate',
-          adcNotificationRate == null
-              ? 'Unavailable on this firmware'
-              : '$adcNotificationRate packets/s',
-        ),
-        ('Uptime', '${(status.uptimeMs / 1000).toStringAsFixed(1)} s'),
-        ('ATT MTU', '${status.attMtu} bytes'),
-        ('Dropped notifications', '${status.droppedNotifications}'),
-        (
-          'Discarded sensor samples',
-          status.version == 3
-              ? '${status.bufferDroppedSamples}'
-              : 'Unavailable',
-        ),
-        if (status.version == 2)
-          ('Combined FIFO and I2C errors', '${status.fifoRecoveries}')
-        else ...[
-          ('FIFO recoveries', '${status.fifoRecoveries}'),
-          ('I2C errors', '${status.i2cErrors}'),
-        ],
-      ],
-    ];
+    return {
+      'Bluetooth': snapshot.connectionDescription,
+      if (snapshot.isConnected) ...{
+        'Bluetooth link': link,
+        'Device status': snapshot.statusMessage ?? 'Receiving',
+        'Raw IMU stream': snapshot.rawStreamState,
+        'ADC stream': snapshot.adcEnabled ? 'Enabled' : 'Disabled',
+        'IMU sample rate':
+            imuRate == null ? snapshot.sampleUnavailable('IMU') : '$imuRate Hz',
+        'ADC sample rate':
+            adcRate == null ? snapshot.sampleUnavailable('ADC') : '$adcRate Hz',
+        'Board': status?.boardName ?? '—',
+        'Firmware': status == null || status.version == 2
+            ? 'Unavailable'
+            : status.firmwareVersion,
+        'Battery charge': status == null ? '—' : '${status.batteryPercent}%',
+        'Battery voltage':
+            status == null ? '—' : '${status.batteryMilliVolts} mV',
+        'Signal strength (RSSI)': rssi == null ? 'Unavailable' : '$rssi dBm',
+        'IMU state': status?.imuStateString.toLowerCase() ?? '—',
+        'Requested IMU sample rate':
+            status == null ? '—' : '${status.requestedRate} Hz',
+        'Device-reported IMU sample rate':
+            status == null ? '—' : '${status.actualSensorRate} Hz',
+        'IMU BLE notification rate':
+            status == null ? '—' : '${status.notificationRate} packets/s',
+        'ADC BLE notification rate': adcNotificationRate != null
+            ? '$adcNotificationRate packets/s'
+            : status == null
+                ? '—'
+                : 'Unavailable on this firmware',
+        'Uptime': status == null
+            ? '—'
+            : '${(status.uptimeMs / 1000).toStringAsFixed(1)} s',
+        'ATT MTU': status == null ? '—' : '${status.attMtu} bytes',
+        'Dropped notifications':
+            status == null ? '—' : '${status.droppedNotifications}',
+        'Discarded sensor samples': status?.version == 3
+            ? '${status!.bufferDroppedSamples}'
+            : 'Unavailable',
+        if (status?.version == 2)
+          'Combined FIFO and I2C errors': '${status!.fifoRecoveries}'
+        else ...{
+          'FIFO recoveries': status == null ? '—' : '${status.fifoRecoveries}',
+          'I2C errors': status == null ? '—' : '${status.i2cErrors}',
+        },
+      },
+    };
   }
 }

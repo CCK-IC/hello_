@@ -256,9 +256,11 @@ class RawImuSample {
 /// Device Status Packet Data
 class DeviceStatus {
   static const _legacyV3Length = 108;
-  static const _extendedV3Length = 112;
+  static const _adcV3Length = 112;
+  static const _rssiV3Length = 114;
   static const _v3FeatureFlags = 0x0003;
   static const _v3AdcNotificationRateFlag = 0x0004;
+  static const _rssiUnavailable = 127;
 
   final int version;
   final int gloveId;
@@ -279,6 +281,9 @@ class DeviceStatus {
 
   /// Accepted ADC notification packets per second, if reported by the device.
   final int? adcNotificationRate;
+
+  /// Received Bluetooth signal strength in dBm, if reported by the device.
+  final int? rssiDbm;
   final int batteryMilliVolts;
   final int batteryPercent;
   final int attMtu;
@@ -305,6 +310,7 @@ class DeviceStatus {
     required this.actualSensorRate,
     required this.notificationRate,
     this.adcNotificationRate,
+    this.rssiDbm,
     required this.batteryMilliVolts,
     required this.batteryPercent,
     required this.attMtu,
@@ -344,7 +350,9 @@ class DeviceStatus {
   }
 
   static bool isV3FrameLength(int length) =>
-      length == _legacyV3Length || length == _extendedV3Length;
+      length == _legacyV3Length ||
+      length == _adcV3Length ||
+      length == _rssiV3Length;
 
   static List<DeviceStatus>? decodeAll(Uint8List bytes) {
     if (bytes.isNotEmpty && bytes[0] == 3) {
@@ -355,30 +363,36 @@ class DeviceStatus {
         return null;
       }
       final data = ByteData.sublistView(bytes);
-      final extended = bytes.length == _extendedV3Length;
+      final hasAdcExtension = bytes.length >= _adcV3Length;
+      final hasRssiExtension = bytes.length == _rssiV3Length;
       var hasAdcNotificationRate = false;
       // Validate both slots before returning either status.
       for (var glove = 0; glove < 2; glove++) {
         final offset = 4 + glove * 52;
-        final adcRate = extended
+        final adcRate = hasAdcExtension
             ? data.getUint16(_legacyV3Length + glove * 2, Endian.little)
             : 0;
+        final rssi = hasRssiExtension ? data.getInt8(_adcV3Length + glove) : 0;
         if ((bytes[2] & (1 << glove)) == 0) {
-          if (!_allZero(bytes, offset, offset + 52) || adcRate != 0) {
+          if (!_allZero(bytes, offset, offset + 52) ||
+              adcRate != 0 ||
+              rssi != 0) {
             return null;
           }
           continue;
         }
         if (bytes[offset + 16] > 100) return null;
+        if (rssi != _rssiUnavailable && (rssi < -127 || rssi > 20)) return null;
         final featureFlags = data.getUint16(offset + 22, Endian.little);
-        if (extended &&
+        if (hasAdcExtension &&
             featureFlags == (_v3FeatureFlags | _v3AdcNotificationRateFlag)) {
           hasAdcNotificationRate = true;
         } else if (featureFlags != _v3FeatureFlags || adcRate != 0) {
           return null;
         }
       }
-      if (extended && !hasAdcNotificationRate) return null;
+      // RSSI can be reported independently of the ADC notification rate.
+      if (bytes.length == _adcV3Length && !hasAdcNotificationRate) return null;
       return [
         for (var glove = 0; glove < 2; glove++)
           if ((bytes[2] & (1 << glove)) != 0) _decodeV3Slot(data, glove)
@@ -392,6 +406,9 @@ class DeviceStatus {
     final o = 4 + glove * 52;
     final board = data.getUint8(o + 14);
     final featureFlags = data.getUint16(o + 22, Endian.little);
+    final rssi = data.lengthInBytes == _rssiV3Length
+        ? data.getInt8(_adcV3Length + glove)
+        : _rssiUnavailable;
     return DeviceStatus(
       version: 3,
       gloveId: glove,
@@ -408,6 +425,7 @@ class DeviceStatus {
       adcNotificationRate: (featureFlags & _v3AdcNotificationRateFlag) != 0
           ? data.getUint16(_legacyV3Length + glove * 2, Endian.little)
           : null,
+      rssiDbm: rssi == _rssiUnavailable ? null : rssi,
       batteryMilliVolts: data.getUint16(o + 10, Endian.little),
       attMtu: data.getUint16(o + 12, Endian.little),
       imuState: data.getUint8(o + 15),
@@ -594,6 +612,13 @@ class RecoverImuStallCommand extends BleControlCommand {
   String get name => 'Request IMU Stall Recovery';
   @override
   Uint8List serialize() => Uint8List.fromList([0x09]);
+}
+
+class EnableRssiStatusCommand extends BleControlCommand {
+  @override
+  String get name => 'Enable RSSI Status';
+  @override
+  Uint8List serialize() => Uint8List.fromList([0x0a]);
 }
 
 bool _validPresence(int mask) => mask >= 1 && mask <= 3;

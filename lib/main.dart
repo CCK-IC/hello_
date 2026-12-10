@@ -95,17 +95,7 @@ class _GloveStreams {
   final analysisRaw =
       StreamController<RawImuHistoryPoint?>.broadcast(sync: true);
   final analysisAdc = StreamController<AdcHistoryPoint?>.broadcast(sync: true);
-  final status = ValueNotifier<DeviceStatusSnapshot>((
-    connection: DeviceStatusConnection.disconnected,
-    deviceName: null,
-    telemetry: null,
-    imuSampleRateHz: null,
-    adcSampleRateHz: null,
-    statusEnabled: false,
-    rawEnabled: false,
-    adcEnabled: false,
-    rawStalled: false,
-  ));
+  DeviceStatusSnapshot status = disconnectedDeviceStatus;
 
   AdcHistory adc;
   int sessionId = 0;
@@ -141,7 +131,6 @@ class _GloveStreams {
   void dispose() {
     analysisRaw.close();
     analysisAdc.close();
-    status.dispose();
   }
 }
 
@@ -156,6 +145,12 @@ class _BleImuAppState extends State<BleImuApp> {
     _GloveStreams(0, 'Main glove'),
     _GloveStreams(1, 'Second glove'),
   ];
+  final _deviceStatuses = ValueNotifier<GloveStatusSnapshot>((
+    host: disconnectedDeviceStatus,
+    slave: null,
+  ));
+  bool _peerSeen = false;
+  bool _rssiRequested = false;
   int _selectedSlot = 0;
   _GloveStreams get _selectedGlove => _gloves[_selectedSlot];
   _GloveStreams get _secondGlove => _gloves[1];
@@ -170,6 +165,8 @@ class _BleImuAppState extends State<BleImuApp> {
   void _updateDeviceStatus(VoidCallback update) {
     setState(update);
     final device = _connectedDevice;
+    final isRelay = device != null &&
+        (_peerSeen || _deviceName(device).toUpperCase().contains('-H-'));
     for (final glove in _gloves) {
       final isMain = glove.slot == 0;
       final connected =
@@ -177,12 +174,14 @@ class _BleImuAppState extends State<BleImuApp> {
       final statusEnabled = connected && _enabledStreams['status']!;
       final rawEnabled = connected && _enabledStreams['rawImu']!;
       final adcEnabled = connected && _enabledStreams['auxiliary']!;
-      glove.status.value = (
+      glove.status = (
         connection: connected
             ? DeviceStatusConnection.connected
-            : _connecting && isMain
-                ? DeviceStatusConnection.connecting
-                : DeviceStatusConnection.disconnected,
+            : !isMain && isRelay && !_peerSeen
+                ? DeviceStatusConnection.waiting
+                : _connecting && isMain
+                    ? DeviceStatusConnection.connecting
+                    : DeviceStatusConnection.disconnected,
         deviceName: connected
             ? isMain
                 ? _deviceName(device)
@@ -198,6 +197,10 @@ class _BleImuAppState extends State<BleImuApp> {
         rawStalled: rawEnabled && glove.rawWatchdog.isStalled(DateTime.now()),
       );
     }
+    _deviceStatuses.value = (
+      host: _gloves.first.status,
+      slave: isRelay ? _secondGlove.status : null,
+    );
   }
 
   void _startRawWatchdog() {
@@ -305,6 +308,7 @@ class _BleImuAppState extends State<BleImuApp> {
     if (glove.slot == 1 && !glove.discovered && _enabledStreams['rawImu']!) {
       glove.rawWatchdog.start(at);
     }
+    if (glove.slot == 1) _peerSeen = true;
     glove.lastSensorAt = at;
   }
 
@@ -347,6 +351,7 @@ class _BleImuAppState extends State<BleImuApp> {
     for (final status in statuses) {
       final glove = _gloves[status.gloveId];
       if (glove.slot == 1) {
+        _peerSeen = true;
         final previousUptime = glove.latestStatus?.uptimeMs;
         if (previousUptime != null &&
             ((status.uptimeMs - previousUptime) & 0xffffffff) >= 0x80000000) {
@@ -371,6 +376,8 @@ class _BleImuAppState extends State<BleImuApp> {
 
   void _resetIngress() {
     _connectionEpoch++;
+    _peerSeen = false;
+    _rssiRequested = false;
     _resetRawIngress();
     _resetAdcIngress(retainPeer: false);
     _statusAssembler.reset();
@@ -513,7 +520,7 @@ class _BleImuAppState extends State<BleImuApp> {
           now.difference(peerActivity) >= _unreportedPeerTimeout) {
         _updateDeviceStatus(_resetSecondGlove);
       } else if (_gloves.any((glove) =>
-          glove.rawWatchdog.isStalled(now) != glove.status.value.rawStalled)) {
+          glove.rawWatchdog.isStalled(now) != glove.status.rawStalled)) {
         _updateDeviceStatus(() {});
       }
     });
@@ -828,6 +835,8 @@ class _BleImuAppState extends State<BleImuApp> {
     }
     // Establish status while the device is not yet sending raw samples.
     if (_enabledStreams["status"] == true) {
+      await _requestRssiStatus(deviceId);
+      _ensureSetupConnected();
       await _subscribe(
         deviceId,
         BleUuids.deviceStatusService,
@@ -866,6 +875,19 @@ class _BleImuAppState extends State<BleImuApp> {
         debugPrint("BLE: MTU request failed; using negotiated MTU: $error");
       }
     }
+  }
+
+  Future<void> _requestRssiStatus(String deviceId) async {
+    if (_rssiRequested) return;
+    // Negotiate once per physical connection, even if a timed-out write
+    // eventually reaches the peripheral after our caller has resumed.
+    _rssiRequested = true;
+    try {
+      await _writeControlCommand(deviceId, EnableRssiStatusCommand());
+    } catch (error) {
+      debugPrint('BLE: continuing with the available status format: $error');
+    }
+    await Future<void>.delayed(_gattDelay);
   }
 
   Future<void> _setSubscription(
@@ -958,12 +980,14 @@ class _BleImuAppState extends State<BleImuApp> {
     try {
       if ((key == "auxiliary" || key == "rawImu") && enabled) {
         await _prepareSensorMtu(device.deviceId);
-        if (!mounted ||
-            _connectionEpoch != connectionEpoch ||
-            !_linkConnected ||
-            !_sameDevice(device.deviceId, _connectedDevice?.deviceId)) {
-          return;
-        }
+      } else if (key == "status" && enabled) {
+        await _requestRssiStatus(device.deviceId);
+      }
+      if (!mounted ||
+          _connectionEpoch != connectionEpoch ||
+          !_linkConnected ||
+          !_sameDevice(device.deviceId, _connectedDevice?.deviceId)) {
+        return;
       }
       await _setSubscription(
           device.deviceId, serviceUuid, characteristicUuid, enabled);
@@ -1051,6 +1075,7 @@ class _BleImuAppState extends State<BleImuApp> {
       glove.dispose();
     }
 
+    _deviceStatuses.dispose();
     UniversalBle.onScanResult = null;
     UniversalBle.onValueChange = null;
     UniversalBle.onConnectionChange = null;
@@ -1126,7 +1151,9 @@ class _BleImuAppState extends State<BleImuApp> {
         title: const Text(BleImuMonitor.title),
         bottom: device != null || _connecting
             ? DeviceStatusTopBar(
-                listenable: glove.status, textScaler: textScaler)
+                listenable: _deviceStatuses,
+                textScaler: textScaler,
+              )
             : null,
         actions: [
           if (device == null)
@@ -1152,7 +1179,7 @@ class _BleImuAppState extends State<BleImuApp> {
                     samples: glove.analysisRaw.stream,
                     adcSamples: glove.analysisAdc.stream,
                     settings: glove.analysisSettings,
-                    deviceStatus: glove.status,
+                    deviceStatus: _deviceStatuses,
                     gloveLabel: gloveLabel,
                     gloveSlot: glove.slot,
                     deviceId: device.deviceId,
@@ -1263,7 +1290,7 @@ class _BleImuAppState extends State<BleImuApp> {
               ],
             ),
           ]),
-        if (_selectedGlove.status.value.rawStalled)
+        if (_selectedGlove.status.rawStalled)
           _StatusNotice(
             _subscriptionGate.isUncertain("rawImu")
                 ? "Raw notifications have stopped. The subscription state is uncertain after a timeout; disconnect and reconnect to retry."
