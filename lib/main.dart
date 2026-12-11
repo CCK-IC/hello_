@@ -102,9 +102,15 @@ class _GloveStreams {
   int sessionId = 0;
   RawImuSample? latestRaw;
   DeviceStatus? latestStatus;
+  DateTime? latestStatusAt;
   DateTime? lastSensorAt;
 
   bool get discovered => latestStatus != null || lastSensorAt != null;
+
+  void clearStatus() {
+    latestStatus = null;
+    latestStatusAt = null;
+  }
 
   void resetRaw(int nextSessionId) {
     sessionId = nextSessionId;
@@ -191,6 +197,7 @@ class _BleImuAppState extends State<BleImuApp> {
                 : '${glove.label} via ${_deviceName(device)}'
             : null,
         telemetry: statusEnabled ? glove.latestStatus : null,
+        statusUpdatedAt: statusEnabled ? glove.latestStatusAt : null,
         imuSampleRateHz: rawEnabled ? glove.latestRaw?.measuredRateHz : null,
         adcSampleRateHz:
             adcEnabled ? glove.adc.latest?.sample.measuredRateHz : null,
@@ -365,6 +372,7 @@ class _BleImuAppState extends State<BleImuApp> {
         }
       }
       glove.latestStatus = status;
+      glove.latestStatusAt = receivedAt;
     }
     _scheduleUiRefresh();
   }
@@ -385,7 +393,7 @@ class _BleImuAppState extends State<BleImuApp> {
     _resetRawIngress();
     _resetAdcIngress(retainPeer: false);
     _statusAssembler.reset();
-    _gloves[0].latestStatus = null;
+    _gloves[0].clearStatus();
     _gloves[0].lastSensorAt = null;
     _clearSecondGlovePresence();
     _secondGlove.rawHistory.clear();
@@ -409,7 +417,7 @@ class _BleImuAppState extends State<BleImuApp> {
 
   void _clearSecondGlovePresence({bool keepSelection = false}) {
     final second = _secondGlove;
-    second.latestStatus = null;
+    second.clearStatus();
     second.lastSensorAt = null;
     second.rawWatchdog.stop();
     if (!keepSelection) _selectedSlot = 0;
@@ -1016,7 +1024,7 @@ class _BleImuAppState extends State<BleImuApp> {
         if (enabled && key == "rawImu") _startRawWatchdog();
         if (!enabled && key == "status") {
           for (final glove in _gloves) {
-            glove.latestStatus = null;
+            glove.clearStatus();
           }
           if (!_secondGlove.discovered) {
             _clearSecondGlovePresence();

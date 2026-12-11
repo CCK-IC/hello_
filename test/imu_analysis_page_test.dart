@@ -256,6 +256,12 @@ void main() {
     final peerMap = find.byType(AdcGloveHeatMap).last;
     final mainPlot = find.byKey(const ValueKey('frequency-history-0'));
     final peerPlot = find.byKey(const ValueKey('frequency-history-1'));
+    final average = find.byKey(const ValueKey('Average fused vibration'));
+    final adcSum = find.byKey(const ValueKey('Combined ADC percussion'));
+    expect(tester.getTopLeft(average).dy, tester.getTopLeft(adcSum).dy);
+    expect(tester.getTopLeft(average).dx,
+        greaterThan(tester.getTopLeft(adcSum).dx));
+    expect(find.textContaining('The Nyquist limit is half'), findsOneWidget);
     expect(tester.getTopLeft(mainMap).dy, tester.getTopLeft(peerMap).dy);
     expect(
         tester.getTopLeft(mainMap).dx, lessThan(tester.getTopLeft(peerMap).dx));
@@ -329,6 +335,89 @@ void main() {
     expect(tester.getTopLeft(mainPlot).dy,
         lessThan(tester.getTopLeft(peerPlot).dy));
     expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox());
+    for (final controller in [...raw, ...adc]) {
+      unawaited(controller.close());
+    }
+  });
+
+  testWidgets('averages both fused vibration frequencies while fresh',
+      (tester) async {
+    await tester.binding.setSurfaceSize(const Size(1200, 2400));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final start = DateTime.utc(2026);
+    var now = start;
+    final raw = [
+      StreamController<RawImuHistoryPoint?>(sync: true),
+      StreamController<RawImuHistoryPoint?>(sync: true),
+    ];
+    final adc = [
+      StreamController<AdcHistoryPoint?>(sync: true),
+      StreamController<AdcHistoryPoint?>(sync: true),
+    ];
+    await tester.pumpWidget(MaterialApp(
+      home: ImuAnalysisPage(
+        samples: raw[0].stream,
+        adcSamples: adc[0].stream,
+        peer:
+            ImuAnalysisPeer(samples: raw[1].stream, adcSamples: adc[1].stream),
+        clock: () => now,
+      ),
+    ));
+
+    void vibrate(int slot, double frequencyHz) {
+      for (var ms = 0; ms <= 5000; ms += 20) {
+        final receivedAt = start.add(Duration(milliseconds: ms));
+        final frame = sensorFrame(
+          kind: 3,
+          rows: 1,
+          mask: 1 << slot,
+          sequence: ms ~/ 20,
+          timestamp: ms,
+        );
+        ByteData.sublistView(frame)
+            .setInt16(32 + slot * 20, 1200, Endian.little);
+        adc[slot].add(
+            AdcHistoryPoint(receivedAt, AdcSample.decodeAll(frame)!.single));
+        raw[slot].add(RawImuHistoryPoint(
+          receivedAt: receivedAt,
+          sample: RawImuSample(
+            version: 3,
+            gloveId: slot,
+            flags: const RawImuFlags(7, 3),
+            accelerometerRangeCode: 0,
+            gyroscopeRangeCode: 0,
+            sequence: ms ~/ 20,
+            timestampMs: ms,
+            accelerometerX: 0,
+            accelerometerY: 0,
+            accelerometerZ: 16384,
+            gyroscopeX: (3000 * math.sin(2 * math.pi * frequencyHz * ms / 1000))
+                .round(),
+            gyroscopeY: 0,
+            gyroscopeZ: 0,
+          ),
+        ));
+      }
+    }
+
+    final average = find.byKey(const ValueKey('Average fused vibration'));
+    final value = find.descendant(
+      of: average,
+      matching: find.textContaining(RegExp(r'^\d+\.\d+ Hz$')),
+    );
+    vibrate(0, 7);
+    await tester.pump(const Duration(seconds: 1));
+    expect(value, findsNothing);
+    vibrate(1, 9);
+    await tester.pump(const Duration(seconds: 1));
+    expect(value, findsOneWidget);
+    final label = tester.widget<Text>(value).data!;
+    expect(double.parse(label.split(' ').first), closeTo(8, 0.05));
+
+    now = now.add(const Duration(seconds: 4));
+    await tester.pump(const Duration(seconds: 1));
+    expect(value, findsNothing);
     await tester.pumpWidget(const SizedBox());
     for (final controller in [...raw, ...adc]) {
       unawaited(controller.close());
@@ -534,6 +623,8 @@ void main() {
     addTearDown(() => tester.binding.setSurfaceSize(null));
     final samples = StreamController<RawImuHistoryPoint?>(sync: true);
     final adcSamples = StreamController<AdcHistoryPoint?>(sync: true);
+    final peerSamples = StreamController<RawImuHistoryPoint?>(sync: true);
+    final peerAdcSamples = StreamController<AdcHistoryPoint?>(sync: true);
     await tester.pumpWidget(MaterialApp(
       theme: ThemeData(
         colorScheme: ColorScheme.fromSeed(seedColor: const Color(0xFF0D6F73)),
@@ -544,12 +635,32 @@ void main() {
         child: child!,
       ),
       home: ImuAnalysisPage(
-          samples: samples.stream, adcSamples: adcSamples.stream),
+        samples: samples.stream,
+        adcSamples: adcSamples.stream,
+        peer: ImuAnalysisPeer(
+          samples: peerSamples.stream,
+          adcSamples: peerAdcSamples.stream,
+        ),
+      ),
     ));
     final pageScroll = find
         .descendant(
             of: find.byType(ListView), matching: find.byType(Scrollable))
         .first;
+    final options = find.widgetWithText(OutlinedButton, 'Heat map options');
+    await tester.scrollUntilVisible(options.hitTestable(), 220,
+        scrollable: pageScroll);
+    await tester.tap(options);
+    await tester.pumpAndSettle();
+    final dialog = find.byType(AlertDialog);
+    final reverse = find.widgetWithText(SwitchListTile, 'Reverse panel order');
+    await tester.ensureVisible(reverse);
+    await tester.tap(reverse);
+    await tester.pumpAndSettle();
+    await tester.tap(find.descendant(
+        of: dialog, matching: find.widgetWithText(FilledButton, 'Apply')));
+    await tester.pumpAndSettle();
+    expect(dialog, findsNothing);
     final minimum = find.widgetWithText(TextField, 'Percussion min');
     final maximum = find.widgetWithText(TextField, 'Percussion max');
     await tester.scrollUntilVisible(minimum, 300, scrollable: pageScroll);
@@ -563,6 +674,8 @@ void main() {
     await tester.pumpWidget(const SizedBox());
     unawaited(samples.close());
     unawaited(adcSamples.close());
+    unawaited(peerSamples.close());
+    unawaited(peerAdcSamples.close());
   });
 
   testWidgets('duration controls announce their names, values and actions',

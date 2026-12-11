@@ -45,6 +45,9 @@ Host-to-Slave links. Device Details keeps live values aligned as they update.
 App **2.2.0+12** shows both gloves together in Analysis and supports combined
 percussion readouts and selective glove recording.
 
+App **2.2.1+13** adds per-glove uptime, heat map options, and an average
+fused vibration readout.
+
 ## Run the app
 
 You need a BLE-capable host and a powered sensor running firmware that implements
@@ -102,9 +105,10 @@ received rate and device telemetry.
 ## Use the dashboard
 
 The dashboard and analysis top bars show the connection, battery charge, IMU
-state, IMU and ADC sample rates in Hz, and their BLE notification rates in
-packets per second. Open **Details** for firmware, battery voltage, uptime,
-ATT MTU, and drop and recovery counters. Enable **Device status** under
+state, uptime, IMU and ADC sample rates in Hz, and their BLE notification
+rates in packets per second. Open **Details** for firmware, battery voltage,
+the last status update in local 24-hour time (HH:mm:ss), ATT MTU, and drop
+and recovery counters. Enable **Device status** under
 **BLE subscriptions** to receive device telemetry. Status starts off on Windows.
 
 | Section | What you can do |
@@ -147,9 +151,11 @@ during the same app session.
 
 Analysis always shows both glove slots. Heat maps sit above the frequency
 estimates. The Host (Main glove) defaults to the right hand, and the Slave
-(Second glove) defaults to the left hand. Use **Swap glove hands** in the
-heat map section if the hardware is worn the other way. The setting mirrors
-the drawings and keeps each ADC channel on its assigned part of the hand.
+(Second glove) defaults to the left hand. Open **Heat map options** to switch
+between palm and back views, reverse the panel order, or swap which hand is
+assigned to the Host and Slave. In the back view, palm-side readings are
+projected onto the drawing at the corresponding positions. Changing the view
+or panel order keeps the readings attached to their original glove and channel.
 Both maps, the two sets of estimates, and the two history plots appear side
 by side where space allows and stack on narrow screens. The maps show raw
 counts on the same fixed logarithmic scale from 0 to 4095. Channels 1–5 mark
@@ -157,10 +163,10 @@ the fingertips from thumb to little finger, channel 6 spans the upper palm,
 and channels 7 and 8 mark the lower palm. Inactive and unavailable channels
 appear neutral.
 
-**Combined percussion** adds the two individual estimates for ADC percussion
-and for fused percussion. Each sum appears only while both corresponding
-estimates are available. The sums describe the two gloves' total cadence in
-Hz, without deduplicating simultaneous taps.
+**Combined glove estimates** adds the two ADC percussion rates and the two
+fused percussion rates. It also shows the arithmetic mean of the two fused
+vibration frequencies. Each card requires a fresh, valid estimate from both
+gloves. The percussion sums count simultaneous taps from both gloves.
 
 **IMU percussion** uses the motion spectrum. With **Acceleration** selected,
 repeated motion can confirm a weak spectral peak. After a short sample gap,

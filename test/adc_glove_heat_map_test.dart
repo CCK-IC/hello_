@@ -94,74 +94,112 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('mirrors the left hand while keeping numbers and values upright',
-      (tester) async {
+  testWidgets('projects all eight regions in each hand and view combination', (
+    tester,
+  ) async {
     final sample = _sample([7, 12, 81, 4095, 120, 140, 160, 180]);
     await _show(tester, sample);
 
-    expect(tester.widget<AdcGloveHeatMap>(find.byType(AdcGloveHeatMap)).hand,
-        GloveHand.right);
-    final right = _paintGlove(tester);
+    final heatMap = tester.widget<AdcGloveHeatMap>(
+      find.byType(AdcGloveHeatMap),
+    );
+    expect(heatMap.hand, GloveHand.right);
+    expect(heatMap.showBack, isFalse);
+    final frontPainter = tester.widget<CustomPaint>(_plot).painter!;
+    final front = _paintGlove(tester);
+    final frontPaths = _drawCalls(front, #drawPath);
+    final frontOvals = _drawCalls(front, #drawOval);
+    final frontNumbers = _drawCalls(front, #drawParagraph);
+    expect(frontPaths, hasLength(3)); // Fill, outline, and details.
+    expect(frontOvals, hasLength(16)); // Fill and outline for each channel.
+    expect(frontNumbers, hasLength(8));
+    final panelSize = tester.getSize(find.byKey(_panelKey));
+    final drawingSize = tester.getSize(_plot);
     final countPosition = tester.getRect(_valueSlot('7'));
     final legendPosition = tester.getRect(find.text('63'));
 
-    await _show(tester, sample, hand: GloveHand.left);
+    for (final (hand, showBack, thumbOnRight) in [
+      (GloveHand.right, false, true),
+      (GloveHand.left, false, false),
+      (GloveHand.right, true, false),
+      (GloveHand.left, true, true),
+    ]) {
+      await _show(tester, sample, hand: hand, showBack: showBack);
+      final drawing = _paintGlove(tester);
+      final paths = _drawCalls(drawing, #drawPath);
+      final ovals = _drawCalls(drawing, #drawOval);
+      final numbers = _drawCalls(drawing, #drawParagraph);
+      final flip = !thumbOnRight;
 
-    final left = _paintGlove(tester);
-    expect(await _thumbColor(tester, xFraction: .05), const Color(0xFF3B528B));
-    expect(tester.getRect(_valueSlot('7')), countPosition);
-    expect(tester.getRect(find.text('63')), legendPosition);
-    expect(tester.getSemantics(_thumb).value, '7 ADC counts');
-    expect(tester.getSemantics(_little).value, '120 ADC counts');
+      expect(paths, hasLength(frontPaths.length));
+      final frontSilhouette = (frontPaths.first.first as Path).getBounds();
+      final silhouette = (paths.first.first as Path).getBounds();
+      expect(
+        silhouette.left,
+        closeTo(
+          flip ? 100 - frontSilhouette.right : frontSilhouette.left,
+          .001,
+        ),
+      );
+      expect(
+        silhouette.right,
+        closeTo(
+          flip ? 100 - frontSilhouette.left : frontSilhouette.right,
+          .001,
+        ),
+      );
+      expect(silhouette.top, frontSilhouette.top);
+      expect(silhouette.bottom, frontSilhouette.bottom);
 
-    final rightPaths = _drawCalls(right, #drawPath);
-    final leftPaths = _drawCalls(left, #drawPath);
-    expect(rightPaths, hasLength(3)); // Fill, outline, and seams.
-    expect(leftPaths, hasLength(rightPaths.length));
-    for (var i = 0; i < rightPaths.length; i++) {
-      final rightBounds = (rightPaths[i].first as Path).getBounds();
-      final leftBounds = (leftPaths[i].first as Path).getBounds();
-      expect(leftBounds.left, closeTo(100 - rightBounds.right, .001));
-      expect(leftBounds.right, closeTo(100 - rightBounds.left, .001));
-      expect(leftBounds.top, rightBounds.top);
-      expect(leftBounds.bottom, rightBounds.bottom);
-    }
+      final detailBounds = (paths.last.first as Path).getBounds();
+      final frontDetailBounds = (frontPaths.last.first as Path).getBounds();
+      final detailWidth = closeTo(frontDetailBounds.width, .001);
+      expect(detailBounds.width, showBack ? isNot(detailWidth) : detailWidth);
+      if (showBack && hand == GloveHand.right) {
+        final backPainter = tester.widget<CustomPaint>(_plot).painter!;
+        expect(backPainter.shouldRepaint(frontPainter), isTrue);
+      }
 
-    final rightOvals = _drawCalls(right, #drawOval);
-    final leftOvals = _drawCalls(left, #drawOval);
-    expect(rightOvals, hasLength(16)); // Fill and outline for each channel.
-    expect(leftOvals, hasLength(rightOvals.length));
-    for (var i = 0; i < rightOvals.length; i++) {
-      final rightRegion = rightOvals[i].first as Rect;
-      final leftRegion = leftOvals[i].first as Rect;
-      expect(leftRegion.center,
-          Offset(100 - rightRegion.center.dx, rightRegion.center.dy));
-      expect(leftRegion.size, rightRegion.size);
-    }
-
-    // The painter moves each glyph with its channel. Both orientations use
-    // only the display-size scale on the canvas, so glyphs keep their shape.
-    expect(
-        left.invocations.map((call) => call.invocation.memberName),
+      expect(ovals, hasLength(frontOvals.length));
+      expect(numbers, hasLength(frontNumbers.length));
+      // Only the display-size scale is applied to the canvas. Each glyph
+      // moves with its projected region and keeps its original orientation.
+      expect(
+        drawing.invocations.map((call) => call.invocation.memberName),
         orderedEquals(
-            right.invocations.map((call) => call.invocation.memberName)));
-    final leftScales = _drawCalls(left, #scale);
-    expect(leftScales, hasLength(1));
-    expect(leftScales.single, _drawCalls(right, #scale).single);
-    expect(leftScales.single.first, greaterThan(0));
-    final rightNumbers = _drawCalls(right, #drawParagraph);
-    final leftNumbers = _drawCalls(left, #drawParagraph);
-    expect(rightNumbers, hasLength(8));
-    expect(leftNumbers, hasLength(rightNumbers.length));
-    for (var i = 0; i < rightNumbers.length; i++) {
-      final rightOrigin = rightNumbers[i][1] as Offset;
-      final leftOrigin = leftNumbers[i][1] as Offset;
-      final rightCenter = (rightOvals[i * 2].first as Rect).center;
-      final leftCenter = (leftOvals[i * 2].first as Rect).center;
-      expect(leftOrigin.dx - leftCenter.dx,
-          closeTo(rightOrigin.dx - rightCenter.dx, .001));
-      expect(leftOrigin.dy - leftCenter.dy, rightOrigin.dy - rightCenter.dy);
+          front.invocations.map((call) => call.invocation.memberName),
+        ),
+      );
+      final scale = _drawCalls(drawing, #scale).single;
+      expect(scale, _drawCalls(front, #scale).single);
+      expect(scale.first, 1.0);
+      for (var channel = 0; channel < numbers.length; channel++) {
+        final region = ovals[channel * 2].first as Rect;
+        final frontRegion = frontOvals[channel * 2].first as Rect;
+        final frontCenter = frontRegion.center;
+        expect(
+          region.center,
+          Offset(flip ? 100 - frontCenter.dx : frontCenter.dx, frontCenter.dy),
+        );
+        expect(region.size, frontRegion.size);
+        final number = (numbers[channel][1] as Offset) - region.center;
+        final frontNumber = (frontNumbers[channel][1] as Offset) - frontCenter;
+        expect(number.dx, closeTo(frontNumber.dx, .001));
+        expect(number.dy, closeTo(frontNumber.dy, .001));
+      }
+
+      expect(
+        await _thumbColor(tester, xFraction: thumbOnRight ? .95 : .05),
+        const Color(0xFF3B528B),
+      );
+      expect(tester.getSemantics(_thumb).value, '7 ADC counts');
+      expect(tester.getSemantics(_little).value, '120 ADC counts');
+      expect(tester.getRect(_valueSlot('7')), countPosition);
+      expect(tester.getRect(find.text('63')), legendPosition);
+      expect(tester.getSize(find.byKey(_panelKey)), panelSize);
+      expect(tester.getSize(_plot), drawingSize);
     }
+    expect(tester.takeException(), isNull);
   });
 }
 
@@ -188,28 +226,35 @@ Future<void> _show(
   double textScale = 1,
   bool dark = false,
   GloveHand? hand,
+  bool showBack = false,
 }) {
-  return tester.pumpWidget(MaterialApp(
-    theme: dark ? ThemeData.dark() : ThemeData.light(),
-    home: Scaffold(
-      body: MediaQuery(
-        data: MediaQueryData(textScaler: TextScaler.linear(textScale)),
-        child: SingleChildScrollView(
-          child: Center(
-            child: SizedBox(
-              width: width,
-              child: RepaintBoundary(
-                key: _panelKey,
-                child: hand == null
-                    ? AdcGloveHeatMap(sample: sample)
-                    : AdcGloveHeatMap(sample: sample, hand: hand),
+  return tester.pumpWidget(
+    MaterialApp(
+      theme: dark ? ThemeData.dark() : ThemeData.light(),
+      home: Scaffold(
+        body: MediaQuery(
+          data: MediaQueryData(textScaler: TextScaler.linear(textScale)),
+          child: SingleChildScrollView(
+            child: Center(
+              child: SizedBox(
+                width: width,
+                child: RepaintBoundary(
+                  key: _panelKey,
+                  child: hand == null
+                      ? AdcGloveHeatMap(sample: sample)
+                      : AdcGloveHeatMap(
+                          sample: sample,
+                          hand: hand,
+                          showBack: showBack,
+                        ),
+                ),
               ),
             ),
           ),
         ),
       ),
     ),
-  ));
+  );
 }
 
 final _plot = find.descendant(

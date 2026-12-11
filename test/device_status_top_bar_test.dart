@@ -28,6 +28,7 @@ void main() {
         '120 Hz',
         '65535 pkt/s',
         '65534 pkt/s',
+        '00:00:26',
       ]) {
         expect(find.text(label).hitTestable(), findsOneWidget);
       }
@@ -113,7 +114,9 @@ void main() {
         (tester) async {
       final statuses = ValueNotifier(_snapshot(
         telemetry: _status(battery: 92, rssi: -55),
-        slave: _snapshot(telemetry: _status(battery: 34, rssi: -78)).host,
+        slave: _snapshot(
+          telemetry: _status(battery: 34, rssi: -78, uptimeMs: 90065000),
+        ).host,
       ));
       addTearDown(statuses.dispose);
       await _showBar(tester, statuses, scale);
@@ -123,6 +126,14 @@ void main() {
       expect(slave.dx, greaterThan(host.dx));
       expect(find.text('92%'), findsOneWidget);
       expect(find.text('34%'), findsOneWidget);
+      expect(find.text('00:00:26').hitTestable(), findsOneWidget);
+      expect(find.text('25:01:05').hitTestable(), findsOneWidget);
+      final hostUptime = find.bySemanticsLabel('Host Uptime');
+      final slaveUptime = find.bySemanticsLabel('Slave Uptime');
+      expect(tester.getSemantics(hostUptime).value,
+          '0 hours, 0 minutes, 26 seconds');
+      expect(tester.getSemantics(slaveUptime).value,
+          '25 hours, 1 minute, 5 seconds');
       expect(find.byIcon(Icons.signal_cellular_alt), findsOneWidget);
       expect(find.byIcon(Icons.signal_cellular_alt_1_bar), findsOneWidget);
       expect(
@@ -147,6 +158,8 @@ void main() {
       await tester.pump();
       expect(find.byIcon(Icons.signal_cellular_alt_2_bar), findsOneWidget);
       expect(find.byIcon(Icons.signal_cellular_off), findsOneWidget);
+      expect(find.text('25:01:05'), findsNothing);
+      expect(tester.getSemantics(slaveUptime).value, 'Waiting for status');
       expect(
           tester
               .getSemantics(find.bySemanticsLabel('Host–Slave relay RSSI'))
@@ -155,6 +168,55 @@ void main() {
       expect(tester.takeException(), isNull);
     });
   }
+
+  testWidgets('last update uses local 24-hour time for each glove',
+      (tester) async {
+    final hostTime = DateTime(2026, 12, 11, 7, 4, 9).toUtc();
+    final peerTime = DateTime(2026, 12, 11, 21, 5, 8).toUtc();
+    final hostStatus = _status();
+    final peerStatus = _status();
+    final statuses = ValueNotifier(_snapshot(
+      telemetry: hostStatus,
+      statusUpdatedAt: hostTime,
+      slave: _snapshot(
+        telemetry: peerStatus,
+        statusUpdatedAt: peerTime,
+      ).host,
+    ));
+    addTearDown(statuses.dispose);
+    await _showBar(tester, statuses, 1);
+    await tester.tap(find.text('Details'));
+    await tester.pumpAndSettle();
+
+    final dialog = find.byType(AlertDialog);
+    Finder detail(String text) =>
+        find.descendant(of: dialog, matching: find.text(text));
+    expect(detail('Last update'), findsOneWidget);
+    expect(detail('07:04:09'), findsOneWidget);
+    expect(detail('21:05:08'), findsOneWidget);
+    expect(tester.getTopLeft(detail('21:05:08')).dx,
+        greaterThan(tester.getTopLeft(detail('07:04:09')).dx));
+
+    statuses.value = _snapshot(
+      telemetry: _status(),
+      statusUpdatedAt: hostTime.add(const Duration(seconds: 1)),
+      slave: _snapshot(
+        telemetry: peerStatus,
+        statusUpdatedAt: peerTime,
+        statusEnabled: false,
+      ).host,
+    );
+    await tester.pump();
+    expect(detail('07:04:10'), findsOneWidget);
+    expect(detail('07:04:09'), findsNothing);
+    expect(detail('21:05:08'), findsNothing);
+    final missing = find.descendant(
+      of: dialog,
+      matching: find.bySemanticsLabel('Slave Last update'),
+    );
+    expect(tester.getSemantics(missing).value, '—');
+    expect(tester.takeException(), isNull);
+  });
 
   testWidgets('live rates keep detail rows and both value columns in place',
       (tester) async {
@@ -256,6 +318,7 @@ GloveStatusSnapshot _snapshot({
   DeviceStatusConnection connection = DeviceStatusConnection.connected,
   String? deviceName = 'Sensor',
   DeviceStatus? telemetry,
+  DateTime? statusUpdatedAt,
   bool statusEnabled = true,
   int? imuSampleRateHz = 72,
   DeviceStatusSnapshot? slave,
@@ -266,6 +329,7 @@ GloveStatusSnapshot _snapshot({
         connection: connection,
         deviceName: deviceName,
         telemetry: telemetry,
+        statusUpdatedAt: statusUpdatedAt,
         imuSampleRateHz: imuSampleRateHz,
         adcSampleRateHz: 120,
         statusEnabled: statusEnabled,
@@ -283,13 +347,14 @@ DeviceStatus _status({
   int actualRate = 90,
   int? adcPackets,
   int version = 3,
+  int uptimeMs = 26890,
 }) =>
     DeviceStatus(
       version: version,
       boardName: 'XIAO ESP32-S3',
       firmwareVersion: '1.5.0',
       imuState: imuState,
-      uptimeMs: 26890,
+      uptimeMs: uptimeMs,
       requestedRate: 100,
       actualSensorRate: actualRate,
       notificationRate: imuPackets,

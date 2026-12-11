@@ -1,7 +1,7 @@
 name: ble_imu_visualizer
 description: High-performance BLE IMU Monitor & 3D Attitude Visualizer
 publish_to: "none"
-version: 2.2.0+12
+version: 2.2.1+13
 
 environment:
   sdk: ">=3.10.0 <4.0.0"

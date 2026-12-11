@@ -11,6 +11,8 @@ typedef DeviceStatusSnapshot = ({
   DeviceStatusConnection connection,
   String? deviceName,
   DeviceStatus? telemetry,
+  // Local arrival time of the latest complete, decoded status frame.
+  DateTime? statusUpdatedAt,
   int? imuSampleRateHz,
   int? adcSampleRateHz,
   bool statusEnabled,
@@ -23,6 +25,7 @@ const DeviceStatusSnapshot disconnectedDeviceStatus = (
   connection: DeviceStatusConnection.disconnected,
   deviceName: null,
   telemetry: null,
+  statusUpdatedAt: null,
   imuSampleRateHz: null,
   adcSampleRateHz: null,
   statusEnabled: false,
@@ -62,7 +65,7 @@ class DeviceStatusTopBar extends StatelessWidget
 
   @override
   Size get preferredSize =>
-      Size.fromHeight(_headerHeight + 4 * _metricHeight + 5);
+      Size.fromHeight(_headerHeight + 5 * _metricHeight + 5);
 
   void _showDetails(BuildContext context) {
     showDialog<void>(
@@ -245,6 +248,17 @@ extension on DeviceStatusSnapshot {
   }
 }
 
+String _hms(int hours, int minutes, int seconds) =>
+    [hours, minutes, seconds].map((part) => '$part'.padLeft(2, '0')).join(':');
+
+String _formatUpdateTime(DateTime? updatedAt) {
+  final local = updatedAt?.toLocal();
+  return local == null ? '—' : _hms(local.hour, local.minute, local.second);
+}
+
+String _spokenDurationPart(int count, String unit) =>
+    '$count $unit${count == 1 ? '' : 's'}';
+
 class _GloveReadings extends StatelessWidget {
   const _GloveReadings({
     required this.snapshot,
@@ -260,6 +274,8 @@ class _GloveReadings extends StatelessWidget {
   Widget build(BuildContext context) {
     final status = snapshot.status;
     final battery = status?.batteryPercent;
+    final uptime =
+        status == null ? null : Duration(milliseconds: status.uptimeMs);
     final rssi = status?.rssiDbm;
     final colors = Theme.of(context).colorScheme;
     final prefix = role == null ? '' : '$role ';
@@ -364,6 +380,30 @@ class _GloveReadings extends StatelessWidget {
               notificationUnavailable: snapshot.statusMessage,
             ),
           ),
+        SizedBox(
+          height: lineHeight,
+          width: double.infinity,
+          child: _Reading(
+            label: '${prefix}Uptime',
+            text: uptime == null
+                ? '—'
+                : _hms(
+                    uptime.inHours,
+                    uptime.inMinutes.remainder(60),
+                    uptime.inSeconds.remainder(60),
+                  ),
+            spokenValue: uptime == null
+                ? snapshot.statusMessage ?? 'Unavailable'
+                : [
+                    _spokenDurationPart(uptime.inHours, 'hour'),
+                    _spokenDurationPart(
+                        uptime.inMinutes.remainder(60), 'minute'),
+                    _spokenDurationPart(
+                        uptime.inSeconds.remainder(60), 'second'),
+                  ].join(', '),
+            icon: Icons.timer_outlined,
+          ),
+        ),
       ]),
     );
   }
@@ -584,6 +624,8 @@ class _DeviceStatusDetails extends StatelessWidget {
     final adcNotificationRate = status?.adcNotificationRate;
     return {
       'Bluetooth': snapshot.connectionDescription,
+      'Last update':
+          _formatUpdateTime(status == null ? null : snapshot.statusUpdatedAt),
       if (snapshot.isConnected) ...{
         'Bluetooth link': link,
         'Device status': snapshot.statusMessage ?? 'Receiving',

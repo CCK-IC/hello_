@@ -6,6 +6,20 @@ file through the repository's normal Git workflow so other checkouts receive it.
 
 The app and sensor firmware are separate repositories. Mac and Windows also use separate checkouts: verify each checkout's repository, branch, commits, and local changes before transferring work. A commit in one checkout does not automatically update another.
 
+## Status and heat map options, app 2.2.1+13
+
+- The Dashboard and Analysis app bars show uptime for each glove. Details
+  shows the local time of the latest received status frame as HH:mm:ss.
+- **Heat map options** controls palm or back view, panel order, and which
+  hand is assigned to each glove. The three settings are independent and
+  persist across Analysis visits for the app session.
+- The combined section shows the mean of the two fresh fused vibration
+  estimates alongside the percussion sums. The Nyquist explanation appears
+  once under **Frequency bands**.
+- All 195 Flutter tests and 27 focused Chrome tests passed, including the
+  heat map popup at 320 px with 200% text scaling. Static analysis, the web
+  release build, and the macOS debug build passed. Sensor input was simulated.
+
 ## App version and glove action targets
 
 - The dashboard and Analysis app bars display the installed release version

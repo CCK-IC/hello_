@@ -29,17 +29,21 @@ const _regions = [
 
 enum GloveHand { left, right }
 
-/// Shows raw ADC counts on a palm-facing glove.
+/// Shows raw ADC counts on a glove viewed from either side.
 /// Supply the latest fresh sample, or null when no fresh reading is available.
 class AdcGloveHeatMap extends StatelessWidget {
   const AdcGloveHeatMap({
     super.key,
     required this.sample,
     this.hand = GloveHand.right,
+    this.showBack = false,
   });
 
   final AdcSample? sample;
   final GloveHand hand;
+
+  /// Projects the same palm-side sensor regions onto the back of the glove.
+  final bool showBack;
 
   @override
   Widget build(BuildContext context) {
@@ -158,6 +162,7 @@ class AdcGloveHeatMap extends StatelessWidget {
                       scheme,
                       readingStyle.fontFamily,
                       hand,
+                      showBack,
                     ),
                   ),
                 ),
@@ -253,12 +258,19 @@ class _GloveRegion {
 }
 
 class _GlovePainter extends CustomPainter {
-  _GlovePainter(this.counts, this.scheme, this.fontFamily, this.hand);
+  _GlovePainter(
+    this.counts,
+    this.scheme,
+    this.fontFamily,
+    this.hand,
+    this.showBack,
+  );
 
   final List<int?> counts;
   final ColorScheme scheme;
   final String? fontFamily;
   final GloveHand hand;
+  final bool showBack;
 
   // A square 100-unit view box keeps centers on the attachment's normalized
   // positions and the sensor marks the same shape at every display width.
@@ -292,11 +304,13 @@ class _GlovePainter extends CustomPainter {
     ..quadraticBezierTo(61, 92, 60, 97)
     ..close();
 
-  static final _seams = Path()
+  static final _cuff = Path()
     ..moveTo(28, 86)
     ..quadraticBezierTo(45, 92, 64, 89)
     ..moveTo(29, 92)
-    ..quadraticBezierTo(44, 96, 61.5, 94)
+    ..quadraticBezierTo(44, 96, 61.5, 94);
+
+  static final _palmDetails = Path.from(_cuff)
     ..moveTo(28, 63)
     ..quadraticBezierTo(40, 58, 53, 59)
     ..moveTo(47, 83)
@@ -312,11 +326,36 @@ class _GlovePainter extends CustomPainter {
     ..moveTo(83, 61)
     ..lineTo(86, 65);
 
+  static final _backDetails = Path.from(_cuff)
+    ..moveTo(24, 54)
+    ..quadraticBezierTo(26, 51, 29, 52)
+    ..moveTo(30, 43)
+    ..quadraticBezierTo(33, 41, 36, 43)
+    ..moveTo(40, 42)
+    ..quadraticBezierTo(44, 39, 48, 42)
+    ..moveTo(53, 44)
+    ..quadraticBezierTo(56, 42, 59, 44)
+    ..moveTo(32, 58)
+    ..quadraticBezierTo(39, 68, 44, 84)
+    ..moveTo(45, 58)
+    ..quadraticBezierTo(50, 71, 50, 85)
+    ..moveTo(57, 56)
+    ..quadraticBezierTo(62, 61, 64, 68)
+    ..moveTo(73, 67)
+    ..quadraticBezierTo(76, 67, 78, 70);
+
   static final _reflection = Matrix4.identity()
     ..setEntry(0, 0, -1)
     ..setEntry(0, 3, _viewBoxSize);
-  static final _leftSilhouette = _silhouette.transform(_reflection.storage);
-  static final _leftSeams = _seams.transform(_reflection.storage);
+  static final _reflectedSilhouette = _silhouette.transform(
+    _reflection.storage,
+  );
+  static final _reflectedPalmDetails = _palmDetails.transform(
+    _reflection.storage,
+  );
+  static final _reflectedBackDetails = _backDetails.transform(
+    _reflection.storage,
+  );
 
   static Color _heatColor(int count) {
     final fraction =
@@ -331,8 +370,14 @@ class _GlovePainter extends CustomPainter {
 
   @override
   void paint(Canvas canvas, Size size) {
-    final isLeft = hand == GloveHand.left;
-    final silhouette = isLeft ? _leftSilhouette : _silhouette;
+    final reflected = (hand == GloveHand.left) != showBack;
+    final silhouette = reflected ? _reflectedSilhouette : _silhouette;
+    final details = switch ((showBack, reflected)) {
+      (true, true) => _reflectedBackDetails,
+      (true, false) => _backDetails,
+      (false, true) => _reflectedPalmDetails,
+      (false, false) => _palmDetails,
+    };
     canvas.save();
     canvas.scale(size.width / _viewBoxSize);
     final fill = Paint()..color = scheme.surfaceContainerLow;
@@ -345,13 +390,13 @@ class _GlovePainter extends CustomPainter {
     outline
       ..color = scheme.outlineVariant
       ..strokeCap = StrokeCap.round;
-    canvas.drawPath(isLeft ? _leftSeams : _seams, outline);
+    canvas.drawPath(details, outline);
 
     outline.color = scheme.outline;
     for (var i = 0; i < _regions.length; i++) {
       final region = _regions[i];
       final count = counts[i];
-      final center = isLeft
+      final center = reflected
           ? Offset(_viewBoxSize - region.center.dx, region.center.dy)
           : region.center;
       final rect = Rect.fromCenter(
@@ -387,6 +432,7 @@ class _GlovePainter extends CustomPainter {
   @override
   bool shouldRepaint(covariant _GlovePainter oldDelegate) =>
       hand != oldDelegate.hand ||
+      showBack != oldDelegate.showBack ||
       scheme != oldDelegate.scheme ||
       fontFamily != oldDelegate.fontFamily ||
       !listEquals(counts, oldDelegate.counts);

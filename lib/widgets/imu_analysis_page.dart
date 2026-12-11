@@ -32,6 +32,8 @@ class ImuAnalysisSettings {
   Duration _recordingPeriod = const Duration(seconds: 10);
   final _recordingSlots = <int>{0, 1};
   bool _swapGloveHands = false;
+  bool _showBackOfHands = false;
+  bool _reverseHeatMapOrder = false;
   int _adcChannel = 0;
   final _adcHighThresholds = <int, int?>{};
 }
@@ -662,9 +664,6 @@ class _ImuAnalysisPageState extends State<ImuAnalysisPage> {
         ])
           _ReadoutLine(value,
               style: theme.bodyMedium!, lines: largeText ? 2 : 1),
-        const SizedBox(height: 8),
-        const Text(
-            'The Nyquist limit is only an upper bound. Motion above it can alias into lower frequencies unless filtered before sampling.'),
       ],
     );
   }
@@ -684,24 +683,98 @@ class _ImuAnalysisPageState extends State<ImuAnalysisPage> {
         child: Text(label, style: Theme.of(context).textTheme.titleMedium),
       );
 
-  Widget _heatMaps() => _AnalysisSection(
-        title: 'Glove heat maps',
-        children: [
-          if (widget.peer != null)
-            SwitchListTile(
-              contentPadding: EdgeInsets.zero,
-              title: const Text('Swap glove hands'),
-              value: _settings._swapGloveHands,
-              onChanged: (swap) =>
-                  setState(() => _settings._swapGloveHands = swap),
+  Widget _heatMaps() {
+    final gloves = _gloves;
+    return _AnalysisSection(
+      title: 'Glove heat maps',
+      children: [
+        Wrap(
+          alignment: WrapAlignment.spaceBetween,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          spacing: 12,
+          runSpacing: 4,
+          children: [
+            Text(_settings._showBackOfHands ? 'Back view' : 'Palm view'),
+            OutlinedButton.icon(
+              onPressed: _showHeatMapOptions,
+              icon: const Icon(Icons.tune),
+              label: const Text('Heat map options'),
             ),
-          _ControlGrid(
-            minWidth: 275,
-            maxColumns: 2,
-            children: [for (final glove in _gloves) _heatMap(glove)],
+          ],
+        ),
+        const SizedBox(height: 8),
+        _ControlGrid(
+          minWidth: 275,
+          maxColumns: gloves.length,
+          children: [
+            for (final glove
+                in _settings._reverseHeatMapOrder ? gloves.reversed : gloves)
+              _heatMap(glove),
+          ],
+        ),
+      ],
+    );
+  }
+
+  Future<void> _showHeatMapOptions() async {
+    var back = _settings._showBackOfHands;
+    var reverse = _settings._reverseHeatMapOrder;
+    var swap = _settings._swapGloveHands;
+    final hasPeer = widget.peer != null;
+    final apply = await showDialog<bool>(
+      context: context,
+      builder: (context) => StatefulBuilder(
+        builder: (context, setOption) => AlertDialog(
+          title: const Text('Heat map options'),
+          scrollable: true,
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              SwitchListTile(
+                contentPadding: EdgeInsets.zero,
+                title: const Text('Show back of hands'),
+                value: back,
+                onChanged: (value) => setOption(() => back = value),
+              ),
+              if (hasPeer) ...[
+                SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text('Reverse panel order'),
+                  subtitle: const Text('Change which glove appears first.'),
+                  value: reverse,
+                  onChanged: (value) => setOption(() => reverse = value),
+                ),
+                SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text('Swap glove hands'),
+                  subtitle: const Text(
+                      'Exchange the Host and Slave hand assignments.'),
+                  value: swap,
+                  onChanged: (value) => setOption(() => swap = value),
+                ),
+              ],
+            ],
           ),
-        ],
-      );
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(context),
+              child: const Text('Cancel'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(context, true),
+              child: const Text('Apply'),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (!mounted || apply != true) return;
+    setState(() {
+      _settings._showBackOfHands = back;
+      _settings._reverseHeatMapOrder = reverse;
+      _settings._swapGloveHands = swap;
+    });
+  }
 
   Widget _heatMap(_GloveAnalysis glove) {
     final isHost = glove.slot == 0;
@@ -711,6 +784,7 @@ class _ImuAnalysisPageState extends State<ImuAnalysisPage> {
     final side = hand == GloveHand.right ? 'Right hand' : 'Left hand';
     final label = '$role glove · $side';
     return Column(
+      key: ValueKey('heat-map-${glove.slot}'),
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         if (widget.peer != null) ...[
@@ -723,7 +797,11 @@ class _ImuAnalysisPageState extends State<ImuAnalysisPage> {
             container: true,
             explicitChildNodes: true,
             label: '$label heat map',
-            child: AdcGloveHeatMap(sample: sample, hand: hand),
+            child: AdcGloveHeatMap(
+              sample: sample,
+              hand: hand,
+              showBack: _settings._showBackOfHands,
+            ),
           ),
         ),
       ],
@@ -736,18 +814,17 @@ class _ImuAnalysisPageState extends State<ImuAnalysisPage> {
           if (widget.peer != null) ...[
             Semantics(
               header: true,
-              child: Text('Combined percussion',
+              child: Text('Combined glove estimates',
                   style: Theme.of(context).textTheme.titleMedium),
             ),
-            const Text(
-                'Sum of the two glove rates. Both estimates must be available.'),
             const SizedBox(height: 8),
             _ControlGrid(
               minWidth: 190,
-              maxColumns: 2,
+              maxColumns: 3,
               children: [
-                _combinedPercussion(now, fused: false),
-                _combinedPercussion(now, fused: true),
+                _combinedEstimate(FrequencySeries.adcPercussion, now),
+                _combinedEstimate(FrequencySeries.fusedPercussion, now),
+                _combinedEstimate(FrequencySeries.fusedVibration, now),
               ],
             ),
             const SizedBox(height: 16),
@@ -763,30 +840,44 @@ class _ImuAnalysisPageState extends State<ImuAnalysisPage> {
         ],
       );
 
-  Widget _combinedPercussion(DateTime now, {required bool fused}) {
+  Widget _combinedEstimate(FrequencySeries series, DateTime now) {
+    final fused = series != FrequencySeries.adcPercussion;
+    final average = series == FrequencySeries.fusedVibration;
     double? rate(_GloveAnalysis glove) {
       if (!_fresh(glove.lastAdcArrival, now) ||
           (fused && !_fresh(glove.lastArrival, now))) {
         return null;
       }
       final analysis = fused ? glove.fusedAnalysis : glove.adcAnalysis;
-      if (analysis == null || analysis.bands.isEmpty) return null;
-      return analysis.bands.first.peakHz;
+      if (analysis == null ||
+          analysis.error != null ||
+          analysis.bands.length <= series.bandIndex) {
+        return null;
+      }
+      return analysis.bands[series.bandIndex].peakHz;
     }
 
     final mainRate = rate(_main);
     final peerRate = rate(_peer);
-    final label =
-        fused ? 'Combined fused percussion' : 'Combined ADC percussion';
+    final label = switch (series) {
+      FrequencySeries.adcPercussion => 'Combined ADC percussion',
+      FrequencySeries.fusedPercussion => 'Combined fused percussion',
+      _ => 'Average fused vibration',
+    };
+    final combined = mainRate == null || peerRate == null
+        ? null
+        : (mainRate + peerRate) / (average ? 2 : 1);
     return _readoutCard(
       ValueKey(label),
       label,
       titleLines: 2,
-      detail: 'Main glove + Second glove',
-      peak: mainRate == null || peerRate == null ? null : mainRate + peerRate,
-      explanation: mainRate == null || peerRate == null
+      detail: average ? 'Mean of both gloves' : 'Sum of both gloves',
+      peak: combined,
+      explanation: combined == null
           ? 'Waiting for valid estimates from both gloves.'
-          : 'Sum of glove cadences',
+          : average
+              ? 'Average of the fused vibration frequencies'
+              : 'Total percussion cadence',
     );
   }
 
@@ -1020,7 +1111,7 @@ class _ImuAnalysisPageState extends State<ImuAnalysisPage> {
       title: 'Frequency bands',
       children: [
         const Text(
-            'These ranges are exploratory placeholders, not validated definitions. Adjust them for your experiment.'),
+            'The Nyquist limit is half the observed sample rate. Motion above it can appear at lower frequencies unless filtered before sampling.'),
         const SizedBox(height: 16),
         _ControlGrid(
           minWidth: 170,

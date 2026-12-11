@@ -1106,10 +1106,24 @@ void main() {
     await tester.tap(find.byTooltip('Analyze IMU data'));
     await tester.pumpAndSettle();
     expect(find.text('Glove analysis'), findsOneWidget);
-    final mainMap = find.byType(AdcGloveHeatMap).first;
-    final peerMap = find.byType(AdcGloveHeatMap).last;
+    Finder heatMap(int slot) => find.descendant(
+          of: find.byKey(ValueKey('heat-map-$slot')),
+          matching: find.byType(AdcGloveHeatMap),
+        );
+    final mainMap = heatMap(0);
+    final peerMap = heatMap(1);
+    final options = find.widgetWithText(OutlinedButton, 'Heat map options');
     final swapHands = find.widgetWithText(SwitchListTile, 'Swap glove hands');
-    expect(tester.widget<SwitchListTile>(swapHands).value, isFalse);
+    final showBack = find.widgetWithText(SwitchListTile, 'Show back of hands');
+    final order = find.widgetWithText(SwitchListTile, 'Reverse panel order');
+    Future<void> openOptions() async {
+      await tester.ensureVisible(options);
+      await tester.tap(options);
+      await tester.pumpAndSettle();
+    }
+
+    expect(swapHands, findsNothing);
+    expect(find.text('Palm view'), findsOneWidget);
     expect(tester.widget<AdcGloveHeatMap>(mainMap).hand, GloveHand.right);
     expect(tester.widget<AdcGloveHeatMap>(peerMap).hand, GloveHand.left);
     expect(find.text('Host glove · Right hand'), findsOneWidget);
@@ -1124,13 +1138,33 @@ void main() {
     _emit(ble, BleUuids.auxiliaryChar, _batch(3, [0], mask: 2));
     await tester.pump(const Duration(milliseconds: 60));
     expect(tester.widget<AdcGloveHeatMap>(peerMap).sample?.gloveId, 1);
-    await tester.ensureVisible(swapHands);
+    await openOptions();
+    expect(tester.widget<SwitchListTile>(swapHands).value, isFalse);
+    await tester.tap(order);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Cancel'));
+    await tester.pumpAndSettle();
+    expect(
+        tester.getTopLeft(mainMap).dx, lessThan(tester.getTopLeft(peerMap).dx));
+
+    await openOptions();
+    await tester.tap(showBack);
+    await tester.pumpAndSettle();
+    await tester.tap(order);
+    await tester.pumpAndSettle();
     await tester.tap(swapHands);
+    await tester.pumpAndSettle();
+    await tester.tap(find.widgetWithText(FilledButton, 'Apply'));
     await tester.pumpAndSettle();
     expect(tester.widget<AdcGloveHeatMap>(mainMap).hand, GloveHand.left);
     expect(tester.widget<AdcGloveHeatMap>(peerMap).hand, GloveHand.right);
     expect(find.text('Host glove · Left hand'), findsOneWidget);
     expect(find.text('Slave glove · Right hand'), findsOneWidget);
+    expect(find.text('Back view'), findsOneWidget);
+    expect(tester.widget<AdcGloveHeatMap>(mainMap).showBack, isTrue);
+    expect(tester.widget<AdcGloveHeatMap>(peerMap).showBack, isTrue);
+    expect(
+        tester.getTopLeft(peerMap).dx, lessThan(tester.getTopLeft(mainMap).dx));
     expect(tester.widget<AdcGloveHeatMap>(mainMap).sample?.gloveId, 0);
     expect(tester.widget<AdcGloveHeatMap>(peerMap).sample?.gloveId, 1);
     _emit(ble, BleUuids.statusChar, statusFrame());
@@ -1141,9 +1175,11 @@ void main() {
     await tester.pumpAndSettle();
     await tester.tap(find.byTooltip('Analyze IMU data'));
     await tester.pumpAndSettle();
-    expect(tester.widget<SwitchListTile>(swapHands).value, isTrue);
     expect(tester.widget<AdcGloveHeatMap>(mainMap).hand, GloveHand.left);
     expect(tester.widget<AdcGloveHeatMap>(peerMap).hand, GloveHand.right);
+    expect(tester.widget<AdcGloveHeatMap>(mainMap).showBack, isTrue);
+    expect(
+        tester.getTopLeft(peerMap).dx, lessThan(tester.getTopLeft(mainMap).dx));
     await tester.pumpWidget(const SizedBox.shrink());
     expect(tester.takeException(), isNull);
   });
@@ -1179,14 +1215,22 @@ void main() {
     expect(reading('100 Hz'), findsOneWidget);
     expect(reading('50 pkt/s'), findsOneWidget);
     expect(snapshot().telemetry?.adcNotificationRate, isNull);
+    final initialStatusAt = snapshot().statusUpdatedAt;
+    expect(initialStatusAt, isNotNull);
 
     final parts = _fragments(statusFrame(adcNotificationRates: {0: 25}), 1);
     _emit(ble, BleUuids.statusChar, parts.first);
     await tester.pump(const Duration(milliseconds: 50));
     expect(snapshot().telemetry?.adcNotificationRate, isNull);
+    expect(snapshot().statusUpdatedAt, initialStatusAt);
     _emit(ble, BleUuids.statusChar, parts.last);
     await tester.pump(const Duration(milliseconds: 50));
     expect(reading('25 pkt/s'), findsOneWidget);
+    final completeStatusAt = snapshot().statusUpdatedAt;
+    expect(completeStatusAt, isNotNull);
+    _emit(ble, BleUuids.rawImuChar, _batch(1, [44], sequence: 102));
+    await tester.pump(const Duration(milliseconds: 50));
+    expect(snapshot().statusUpdatedAt, completeStatusAt);
 
     await tester.tap(find.byTooltip('Analyze IMU data'));
     await tester.pumpAndSettle();
@@ -1206,6 +1250,7 @@ void main() {
     await _toggle(tester, 'Device status');
     expect(snapshot().statusEnabled, isFalse);
     expect(snapshot().telemetry, isNull);
+    expect(snapshot().statusUpdatedAt, isNull);
     expect(reading('12%'), findsNothing);
     expect(reading('-65 dBm'), findsNothing);
     expect(reading('45 Hz'), findsOneWidget);
@@ -1217,6 +1262,7 @@ void main() {
     expect(snapshot().connection, DeviceStatusConnection.disconnected);
     expect(snapshot().imuSampleRateHz, isNull);
     expect(snapshot().adcSampleRateHz, isNull);
+    expect(snapshot().statusUpdatedAt, isNull);
     expect(reading('45 Hz'), findsNothing);
     await tester.pumpWidget(const SizedBox.shrink());
   });
