@@ -4,6 +4,10 @@ import 'package:ble_imu_visualizer/models/imu_frequency_analysis.dart';
 import 'package:ble_imu_visualizer/models/raw_imu_history.dart';
 import 'package:flutter_test/flutter_test.dart';
 
+const _legacyHeader = 'estimate_time_utc,elapsed_ms,sensor,window_duration_ms,'
+    'sample_count,sample_rate_hz,nyquist_hz,analysis_error,'
+    'band,band_min_hz,band_max_hz,candidate_peak_hz,unavailable_reason';
+
 void main() {
   test('exports every band and preserves unavailable estimates and settings',
       () {
@@ -28,7 +32,7 @@ void main() {
     final csv = frequencyRecordingCsv([point], startedAt: startedAt);
     final lines = csv.trim().split('\n');
     expect(lines, hasLength(3));
-    expect(lines.first, startsWith('estimate_time_utc,elapsed_ms,'));
+    expect(lines.first, _legacyHeader);
     final first = lines[1].split(',');
     expect(first[0], '2026-11-02T00:00:01.250Z');
     expect(first[2], 'accelerometer');
@@ -103,5 +107,127 @@ void main() {
       ('fused_gyroscope_adc_ch_3', 'Percussion', 2),
       ('fused_gyroscope_adc_ch_3', 'Vibration', 8),
     ]);
+  });
+
+  test('merges glove histories chronologically and orders timestamp ties', () {
+    final start = DateTime.utc(2026, 11, 24);
+    const band = FrequencyBand('Percussion', 1.5, 5.5);
+    const estimate = ImuFrequencyAnalysis(
+      error: null,
+      sampleRateHz: 60,
+      nyquistHz: 30,
+      duration: Duration(seconds: 4),
+      sampleCount: 241,
+      bands: [FrequencyBandResult(band, 3, null)],
+    );
+    const gap = ImuFrequencyAnalysis(
+      error: 'Stream ended',
+      sampleRateHz: null,
+      nyquistHz: null,
+      duration: Duration.zero,
+      sampleCount: 0,
+      bands: [FrequencyBandResult(band, null, 'Stream ended')],
+    );
+    final tied = start.add(const Duration(milliseconds: 200));
+    final last = FrequencyHistoryPoint(
+      timestamp: start.add(const Duration(milliseconds: 300)),
+      sensor: RawSensorType.gyroscope,
+      analysis: estimate,
+    );
+    final first = FrequencyHistoryPoint(
+      timestamp: start.add(const Duration(milliseconds: 100)),
+      sensor: RawSensorType.accelerometer,
+      analysis: estimate,
+    );
+    final csv = frequencyRecordingCsvForGloves({
+      2: [
+        last,
+        FrequencyHistoryPoint(
+          timestamp: tied,
+          sensor: RawSensorType.accelerometer,
+          analysis: gap,
+        ),
+        first,
+      ],
+      1: [
+        FrequencyHistoryPoint(
+          timestamp: tied.toLocal(),
+          sensor: RawSensorType.gyroscope,
+          analysis: estimate,
+          adc: estimate,
+          fused: estimate,
+          adcChannel: 3,
+        ),
+        FrequencyHistoryPoint(
+          timestamp: tied,
+          sensor: RawSensorType.accelerometer,
+          analysis: estimate,
+        ),
+      ],
+    }, startedAt: start, deviceId: 'relay-address');
+
+    final lines = csv.trim().split('\n');
+    expect(lines.first, '$_legacyHeader,device_id,glove_slot');
+    final rows = lines.skip(1).map((line) => line.split(',')).toList();
+    expect(rows, everyElement(hasLength(15)));
+    expect(rows.map((row) => row[13]), everyElement('relay-address'));
+    expect(rows.map((row) => (num.parse(row[1]), row[2], row[14])), [
+      (100, 'accelerometer', '2'),
+      (200, 'gyroscope', '1'),
+      (200, 'adc_ch_4', '1'),
+      (200, 'fused_gyroscope_adc_ch_4', '1'),
+      (200, 'accelerometer', '1'),
+      (200, 'accelerometer', '2'),
+      (300, 'gyroscope', '2'),
+    ]);
+    expect(rows[1][0], '2026-11-24T00:00:00.200Z');
+    expect(rows[1].sublist(3, 13).map((cell) => num.tryParse(cell) ?? cell),
+        [4000, 241, 60, 30, '', 'Percussion', 1.5, 5.5, 3, '']);
+    expect(rows[5].sublist(3, 13).join(','),
+        '0,0,,,Stream ended,Percussion,1.5,5.5,,Stream ended');
+    final legacy = frequencyRecordingCsv([last, first], startedAt: start);
+    expect(
+        legacy
+            .trim()
+            .split('\n')
+            .skip(1)
+            .map((row) => num.parse(row.split(',')[1])),
+        [300, 100]);
+  });
+
+  test('keeps the glove columns for empty input and optional device IDs', () {
+    final start = DateTime.utc(2026, 11, 24);
+    expect(frequencyRecordingCsvForGloves({}, startedAt: start),
+        '$_legacyHeader,device_id,glove_slot\n');
+    final point = FrequencyHistoryPoint(
+      timestamp: start,
+      sensor: RawSensorType.gyroscope,
+      analysis: const ImuFrequencyAnalysis(
+        error: 'Stream ended',
+        sampleRateHz: null,
+        nyquistHz: null,
+        duration: Duration.zero,
+        sampleCount: 0,
+        bands: [],
+      ),
+    );
+    final histories = {
+      1: <FrequencyHistoryPoint>[],
+      2: [point]
+    };
+    final noDevice =
+        frequencyRecordingCsvForGloves(histories, startedAt: start);
+    final lines = noDevice.trim().split('\n');
+    expect(lines, hasLength(2));
+    expect(lines.first, '$_legacyHeader,device_id,glove_slot');
+    final row = lines.last.split(',');
+    expect(row.first, '2026-11-24T00:00:00.000Z');
+    expect(num.parse(row[1]), 0);
+    expect(row.skip(2).join(','),
+        'gyroscope,0,0,,,Stream ended,,,,,Stream ended,,2');
+    final withDevice = frequencyRecordingCsvForGloves(histories,
+        startedAt: start, deviceId: 'relay, "test"');
+    expect(
+        withDevice.trim().split('\n').last, endsWith(',"relay, ""test""",2'));
   });
 }

@@ -32,8 +32,8 @@ App **1.2.3+8** adds a live glove ADC heat map and keeps live readout sizes
 steady as values change.
 
 App **2.0.0+9** receives both gloves through one firmware 2.0.0 Host
-connection. The dashboard glove picker selects the glove for live plots and
-analysis. Each glove retains its own samples, status and device clock.
+connection. The dashboard glove picker selects the glove for its live plots.
+Each glove retains its own samples, status and device clock.
 
 App **2.0.1+10** adds **Recover IMU stall** for firmware 2.0.1 and keeps
 **Reset DMP FIFO** as a separate action.
@@ -41,6 +41,9 @@ App **2.0.1+10** adds **Recover IMU stall** for firmware 2.0.1 and keeps
 App **2.1.0+11** shows Host and Slave battery and signal together in the top
 bar. With firmware 2.1.0, the signal bars show the app-to-Host and
 Host-to-Slave links. Device Details keeps live values aligned as they update.
+
+App **2.2.0+12** shows both gloves together in Analysis and supports combined
+percussion readouts and selective glove recording.
 
 ## Run the app
 
@@ -80,13 +83,15 @@ Use a physical device for mobile BLE testing. For web deployment, run
    Bluetooth chooser to add it to the app's list.
 3. Select **Connect** on the sensor card. Once setup finishes, the dashboard
    opens and starts receiving raw IMU data. Use the disconnect button in the app
-   bar when finished.
+   bar when finished. The app bar displays the installed app version.
 
 For a pair, power both gloves and connect to `XIAO-IMU-RAW-H-xxxx`. The Host
 connects to its configured `XIAO-IMU-RAW-S-xxxx` Slave automatically. Use the
-dashboard glove picker when the relay starts sending the second stream. The
-dashboard control commands apply to the Host. Configure the Slave IMU and ADC
-rates in the Host firmware settings.
+dashboard glove picker when the relay starts sending the second stream. Under
+**Device actions**, select **Host** or **Slave** to recover an IMU stall, reset
+the DMP FIFO, or power off that glove. Slave actions require the relay control
+characteristic on the Host and an active Slave link. Stream settings apply to
+the Host. Configure the Slave IMU and ADC rates in the Host firmware settings.
 
 If the sensor does not appear, move it closer, check that it is advertising,
 disconnect it from any other client, and scan again. If a subscription times out
@@ -111,7 +116,7 @@ ATT MTU, and drop and recovery counters. Enable **Device status** under
 
 The IMU rate control sends command `01` and defaults to 45 Hz. The ADC rate
 control sends command `08` and requires firmware 1.4.1 or later with AUX ADC
-enabled. It starts at a 100 Hz selection and displays the last rate accepted by
+enabled. It starts at a 45 Hz selection and displays the last rate accepted by
 the connected device. The app reapplies a previously accepted rate when
 reconnecting to that device. A v3 notification can contain several samples, so
 sensor samples/second and BLE notification packets/second are separate
@@ -126,24 +131,36 @@ screen-reader labels.
    subscriptions** for ADC and fused estimates. Open **Analyze IMU data** from
    the app bar.
 2. Analysis starts with **Angular velocity**. You can switch to
-   **Acceleration**. Choose the **ADC analysis channel** for your sensor input
-   and collect several seconds of movement. ADC and fused results use the same
-   configured bands as the original IMU results.
+   **Acceleration**. Choose an ADC channel and vibration gate for each glove,
+   then collect several seconds of movement. Both gloves use the same IMU
+   signal and frequency bands.
 3. Adjust the ranges under **Frequency bands** and select **Apply bands**. The
    defaults are **1–5 Hz** for percussion and **6.5–10 Hz** for vibration.
-4. Use **Frequency history** to show any of the five series. Set a display
-   window from 10 seconds to 5 minutes and a history buffer from 1 to 60 minutes.
+4. Use **Frequency history** to show any of the five series. Both plots share
+   a time window and frequency scale. Set a display window from 10 seconds to
+   5 minutes and a history buffer from 1 to 60 minutes. Choose **Main glove**,
+   **Second glove**, or both under **Include in recording and CSV export**.
+   The selection applies to timed recordings and buffer exports.
 
 Applied choices are kept when you return to the dashboard and reopen analysis
 during the same app session.
 
-The **ADC glove heat map** sits beside the frequency estimates on wide screens
-and between the primary and fused estimates on narrow screens. Channels 1–5
-mark the fingertips from thumb to little finger. Channel 6 spans the upper
-palm, and channels 7 and 8 mark
-the lower palm on the little-finger and thumb sides. Each channel shows its
-raw ADC count. The fixed logarithmic color scale spans 0–4095 counts, the
-12-bit ADC range. Inactive channels and unavailable readings appear neutral.
+Analysis always shows both glove slots. Heat maps sit above the frequency
+estimates. The Host (Main glove) defaults to the right hand, and the Slave
+(Second glove) defaults to the left hand. Use **Swap glove hands** in the
+heat map section if the hardware is worn the other way. The setting mirrors
+the drawings and keeps each ADC channel on its assigned part of the hand.
+Both maps, the two sets of estimates, and the two history plots appear side
+by side where space allows and stack on narrow screens. The maps show raw
+counts on the same fixed logarithmic scale from 0 to 4095. Channels 1–5 mark
+the fingertips from thumb to little finger, channel 6 spans the upper palm,
+and channels 7 and 8 mark the lower palm. Inactive and unavailable channels
+appear neutral.
+
+**Combined percussion** adds the two individual estimates for ADC percussion
+and for fused percussion. Each sum appears only while both corresponding
+estimates are available. The sums describe the two gloves' total cadence in
+Hz, without deduplicating simultaneous taps.
 
 **IMU percussion** uses the motion spectrum. With **Acceleration** selected,
 repeated motion can confirm a weak spectral peak. After a short sample gap,
@@ -162,9 +179,9 @@ The automatic gate uses a recent low ADC reading as a reference. If the ADC is
 already high, open **Vibration gate** and set a minimum ADC count for the
 selected channel. Both fused estimates use the glove's device clock.
 
-History records at most one new estimate per second when fresh samples arrive
-and retains up to 3,600 estimates. The chart leaves gaps when estimates are
-unavailable or when the inputs or band settings change. Candidate
+Each glove's history records at most one new estimate per second when fresh
+samples arrive and retains up to 3,600 estimates. The plots leave gaps when
+estimates are unavailable or when the inputs or band settings change. Candidate
 peaks describe periodic motion in the selected signal and are not a clinical
 assessment.
 
@@ -195,12 +212,13 @@ wall-clock measurement of acquisition time.
 The raw history can retain samples across connections, so use a timed recording
 for a separate file per sensor. Keep the sensor connected until it finishes.
 
-Frequency CSV contains one row per estimate, source, and band, with band bounds,
-sample rate, candidate peak, and the reason when a peak is unavailable. The
-`sensor` column identifies the source, for example `accelerometer`, `adc_ch_1`,
-or `fused_accelerometer_adc_ch_1`. Save the history before leaving the analysis page or
-disconnecting. If a connection ends during a frequency recording, select
-**Save recording CSV** on that page to save the partial recording.
+Frequency CSV contains one row per glove, estimate, source, and band, with band
+bounds, sample rate, candidate peak, and the reason when a peak is unavailable.
+The `sensor` column identifies the source, for example `accelerometer`,
+`adc_ch_1`, or `fused_accelerometer_adc_ch_1`. Save the history before leaving
+the analysis page or disconnecting. When a glove stream resets during a
+recording, another selected glove can continue recording. If the recording
+ends early, use **Save recording CSV** to save the partial recording.
 
 Chrome downloads the file. Android, iOS, macOS, and Windows use a native save
 dialog. The pinned save plugin does not implement that dialog on Linux. The ADC
@@ -218,6 +236,7 @@ order, and offsets are zero-based.
 | Auxiliary ADC | `8f7c0010-4f54-4d55-8000-5849414f494d` | `8f7c0011-4f54-4d55-8000-5849414f494d` |
 | Device status | `8f7c0020-4f54-4d55-8000-5849414f494d` | `8f7c0021-4f54-4d55-8000-5849414f494d` |
 | Control writes | `8f7c0020-4f54-4d55-8000-5849414f494d` | `8f7c0022-4f54-4d55-8000-5849414f494d` |
+| Slave action relay (Host firmware) | `8f7c0020-4f54-4d55-8000-5849414f494d` | `8f7c0023-4f54-4d55-8000-5849414f494d` |
 
 ### Control commands
 
@@ -227,7 +246,15 @@ order, and offsets are zero-based.
 | Set status update period | `02` followed by an unsigned 16-bit period in ms (250–60,000 on the wire) |
 | Set slow/debug mode | `04 00` for off, `04 01` for on |
 | Request power-off | `05 A5 5A` |
-| Request sensor recovery | `06` |
+| Reset DMP FIFO | `06` |
+| Recover IMU stall | `09` |
+
+To target the Slave, the app writes a nonzero little-endian 16-bit request ID
+followed by the existing `06`, `09`, or `05 A5 5A` payload to the Host's
+Slave action relay. A read returns the same ID and a result byte. The values
+are `00` pending, `01` accepted by the Slave, `02` rejected or relay error,
+and `03` Slave disconnected before acknowledgement. Acceptance means the
+request reached the Slave. Recovery or shutdown can finish asynchronously.
 
 ### Batched protocol v3 (firmware 1.4.0)
 
@@ -243,9 +270,9 @@ Every v3 frame physically includes two fixed-width glove slots. Slot 0 is the
 local transmitting glove; slot 1 metadata and payload are **zero-filled** in
 every sensor row and status snapshot in this release. The presence mask is
 `0x01`, so reserved bytes never create readings. This reservation consumes real
-frame space and BLE bandwidth. It does not implement second-glove discovery,
-pairing, relay, or synchronization. Decoded records retain glove IDs, and the
-local history/analysis pipeline uses only slot 0.
+frame space and BLE bandwidth. Firmware 2.0.0 adds relay support. With
+relay-enabled firmware, the app consumes both glove slots and keeps their
+sample histories and analysis separate.
 
 Sensor frames have a 28-byte header and 1–8 rows containing both slots. Each
 sample reconstructs its original sequence and device timestamp from its slot's

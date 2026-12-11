@@ -1,10 +1,50 @@
 # BLE project handoff
 
-Last updated: 2026-12-09. Update this file after each meaningful test or change,
+Last updated: 2026-12-11. Update this file after each meaningful test or change,
 including the result, relevant commit, and remaining work. Share the updated
 file through the repository's normal Git workflow so other checkouts receive it.
 
 The app and sensor firmware are separate repositories. Mac and Windows also use separate checkouts: verify each checkout's repository, branch, commits, and local changes before transferring work. A commit in one checkout does not automatically update another.
+
+## App version and glove action targets
+
+- The dashboard and Analysis app bars display the installed release version
+  from `package_info_plus`. This dependency requires Flutter 3.38.1 and Dart
+  3.10 or later.
+- **Device actions** has its own Host or Slave target, with Host selected
+  on a new connection. Stream settings continue to apply to the Host.
+  Slave actions use the Host's optional `0023` relay characteristic and
+  report success only after a matching Slave acknowledgement.
+- The companion `Glove_Firmware` checkout contains the relay implementation.
+  ESP-IDF 6.1 builds passed for ESP32-S3 Host and Slave, and the firmware
+  packet and result lifecycle regression passed. To use the selector on
+  hardware, install the updated firmware on the Host. The Slave can keep its
+  current firmware if it supports the requested action.
+- All 193 Flutter tests and 6 focused Chrome tests passed. Static analysis,
+  the web release build, and the macOS debug build passed. The simulated BLE
+  tests cover acknowledgement, rejection, legacy Host compatibility, and loss
+  of the selected Slave during Power Off confirmation. Physical relay action
+  testing is pending.
+
+## Paired glove analysis, app 2.2.0+12
+
+- Analysis subscribes to both glove slots independently of the dashboard
+  selection. Heat maps and readouts clear per glove when its stream resets.
+  Both panes share the chosen IMU signal and frequency bands. ADC channels and
+  vibration gates remain per glove.
+- Heat maps default to Host right hand and Slave left hand. **Swap glove hands**
+  reverses both drawings while keeping sensor slots and channel assignments.
+  The choice persists across Analysis visits during the app session.
+- Combined ADC and fused percussion add the two valid individual estimates.
+  History compares both glove slots on a shared frequency scale. The glove
+  selection applies to timed recording and buffer export, with one CSV
+  identifying each row by `glove_slot`.
+- After adding handedness, all 187 Flutter tests and 17 focused Chrome tests
+  passed, along with static analysis. Paired analysis tests use simulated
+  sensor data. They cover desktop and narrow layouts, summed rates, peer
+  interruption, selective CSV export, and swapping hands across Analysis
+  visits. The web release and macOS debug builds passed before the handedness
+  change.
 
 ## Glove status and RSSI, app 2.1.0+11
 

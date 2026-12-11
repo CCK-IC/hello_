@@ -7,6 +7,7 @@ import 'package:flutter_test/flutter_test.dart';
 
 FrequencyHistoryPoint point(int second,
     {double? peak = 2,
+    double? vibrationPeak,
     double max = 5,
     RawSensorType sensor = RawSensorType.accelerometer}) {
   return FrequencyHistoryPoint(
@@ -21,8 +22,8 @@ FrequencyHistoryPoint point(int second,
       bands: [
         FrequencyBandResult(FrequencyBand('Percussion band', 1, max), peak,
             peak == null ? 'No peak' : null),
-        const FrequencyBandResult(
-            FrequencyBand('Vibration band', 6.5, 10), null, 'Unavailable'),
+        FrequencyBandResult(const FrequencyBand('Vibration band', 6.5, 10),
+            vibrationPeak, vibrationPeak == null ? 'Unavailable' : null),
       ],
     ),
   );
@@ -57,6 +58,44 @@ void main() {
     expect(frequencyPlotSegments(points, FrequencySeries.vibration), isEmpty);
   });
 
+  test('shared maximum uses visible finite peaks from selected series', () {
+    final now = point(10).timestamp;
+    final histories = [
+      [
+        point(4, peak: 50),
+        point(5, peak: 4),
+        point(6, peak: double.infinity),
+        point(7, peak: double.nan),
+      ],
+      [point(10, peak: 3, vibrationPeak: 8), point(11, peak: 50)],
+    ];
+
+    expect(
+      sharedFrequencyHistoryMaximum(histories,
+          visiblePeriod: const Duration(seconds: 5),
+          selected: const {FrequencySeries.percussion},
+          now: now),
+      4.4,
+    );
+    expect(
+      sharedFrequencyHistoryMaximum(histories,
+          visiblePeriod: const Duration(seconds: 5),
+          selected: const {
+            FrequencySeries.percussion,
+            FrequencySeries.vibration
+          },
+          now: now),
+      8.8,
+    );
+    expect(
+      sharedFrequencyHistoryMaximum(histories,
+          visiblePeriod: const Duration(seconds: 5),
+          selected: const {FrequencySeries.adcPercussion},
+          now: now),
+      isNull,
+    );
+  });
+
   testWidgets('chart handles empty selection and missing estimates',
       (tester) async {
     final now = DateTime(2026).add(const Duration(seconds: 10));
@@ -74,8 +113,56 @@ void main() {
                 history: [point(9)],
                 visiblePeriod: const Duration(seconds: 10),
                 selected: const {FrequencySeries.vibration},
+                maximumHz: 8.8,
                 now: now))));
     expect(find.text('Waiting for frequency estimates...'), findsOneWidget);
+    expect(find.text('8.8 Hz'), findsNothing);
+  });
+
+  testWidgets('side-by-side charts paint peaks on the shared scale',
+      (tester) async {
+    final now = point(10).timestamp;
+    const period = Duration(seconds: 5);
+    const selected = {FrequencySeries.percussion};
+    final histories = [
+      [point(10)],
+      [point(10, peak: 4)],
+    ];
+    final maximum = sharedFrequencyHistoryMaximum(histories,
+        visiblePeriod: period, selected: selected, now: now);
+    await tester.pumpWidget(MaterialApp(
+      home: Scaffold(
+        body: Row(children: [
+          for (final history in histories)
+            Expanded(
+              child: FrequencyHistoryChart(
+                history: history,
+                visiblePeriod: period,
+                selected: selected,
+                now: now,
+                maximumHz: maximum,
+              ),
+            ),
+        ]),
+      ),
+    ));
+
+    expect(find.text('4.4 Hz'), findsNWidgets(2));
+    expect(
+      find.bySemanticsLabel(RegExp(r'axis runs from 0 Hz to 4\.4 Hz')),
+      findsNWidgets(2),
+    );
+    final plots = find.descendant(
+        of: find.byType(FrequencyHistoryChart),
+        matching: find.byType(CustomPaint));
+    for (final (index, peak) in [2.0, 4.0].indexed) {
+      final plot = plots.at(index);
+      final size = tester.getSize(plot);
+      final painter = tester.widget<CustomPaint>(plot).painter!;
+      final expectedY = size.height - 4 - peak / 4.4 * (size.height - 8);
+      expect((Canvas canvas) => painter.paint(canvas, size),
+          paints..circle(y: expectedY, radius: 3));
+    }
   });
 
   testWidgets('chart describes the visible window and selected series',

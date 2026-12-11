@@ -69,11 +69,11 @@ void main() {
     expect(tester.getSemantics(statusSlider).value, '$sentPeriod milliseconds');
 
     final adc = tester.getSemantics(adcSlider);
-    expect(adc.value, '100 hertz');
+    expect(adc.value, '${defaultRequestedAdcRateHz.toInt()} hertz');
     adc.owner!.performAction(adc.id, SemanticsAction.decrease);
     await tester.pump();
     final sentAdcRate = (commands.last as SetAdcRateCommand).rateHz;
-    expect(sentAdcRate, lessThan(100));
+    expect(sentAdcRate, lessThan(defaultRequestedAdcRateHz));
     expect(tester.getSemantics(adcSlider).value, '$sentAdcRate hertz');
 
     final slowMode = tester.getSemantics(find.byType(Switch));

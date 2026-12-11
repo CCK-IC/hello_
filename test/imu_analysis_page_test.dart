@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:math' as math;
+import 'dart:typed_data';
 
 import 'package:ble_imu_visualizer/models/adc_history.dart';
 import 'package:ble_imu_visualizer/models/protocol.dart';
@@ -147,7 +148,7 @@ void main() {
     final cardSize = tester.getSize(card);
     final mapSize = tester.getSize(map);
     final mapPosition = tester.getTopLeft(map);
-    expect(mapPosition.dx, greaterThan(tester.getTopRight(card).dx));
+    expect(tester.getBottomLeft(map).dy, lessThan(tester.getTopLeft(card).dy));
     expect(tester.widget<AdcGloveHeatMap>(map).sample, isNull);
 
     final reading = AdcSample.decode(sensorFrame(kind: 3, rows: 1))!;
@@ -171,12 +172,167 @@ void main() {
 
     await tester.binding.setSurfaceSize(const Size(320, 2400));
     await tester.pump();
-    expect(
-        tester.getTopLeft(map).dy, greaterThan(tester.getBottomLeft(card).dy));
+    expect(tester.getBottomLeft(map).dy, lessThan(tester.getTopLeft(card).dy));
     expect(tester.takeException(), isNull);
     await tester.pumpWidget(const SizedBox());
     unawaited(imu.close());
     unawaited(adc.close());
+  });
+
+  testWidgets('sums two glove cadences and exports only the chosen gloves',
+      (tester) async {
+    await tester.binding.setSurfaceSize(const Size(1200, 3600));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final raw = List.generate(
+        2, (_) => StreamController<RawImuHistoryPoint?>(sync: true));
+    final adc =
+        List.generate(2, (_) => StreamController<AdcHistoryPoint?>(sync: true));
+    final exports = <String>[];
+    final start = DateTime.utc(2026);
+    var now = start;
+    await tester.pumpWidget(MaterialApp(
+      home: ImuAnalysisPage(
+        samples: raw[0].stream,
+        adcSamples: adc[0].stream,
+        peer:
+            ImuAnalysisPeer(samples: raw[1].stream, adcSamples: adc[1].stream),
+        deviceId: 'relay',
+        clock: () => now,
+        saveCsv: (csv, _, __) async => exports.add(csv),
+      ),
+    ));
+    int impact(int ms, int slot) {
+      final distance = (ms % (slot == 0 ? 500 : 400) - 200) / 35;
+      return (3000 * math.exp(-distance * distance / 2)).round();
+    }
+
+    void emit(int slot, int from, int to) {
+      for (var ms = from; ms <= to; ms += 10) {
+        final receivedAt = start.add(Duration(milliseconds: ms));
+        final peak = impact(ms, slot);
+        final frame = sensorFrame(
+            kind: 3,
+            rows: 1,
+            mask: 1 << slot,
+            sequence: ms ~/ 10,
+            timestamp: ms);
+        ByteData.sublistView(frame)
+            .setInt16(32 + slot * 20, 500 + peak, Endian.little);
+        adc[slot].add(
+            AdcHistoryPoint(receivedAt, AdcSample.decodeAll(frame)!.single));
+        if (ms % 20 != 0) continue;
+        raw[slot].add(RawImuHistoryPoint(
+          receivedAt: receivedAt,
+          sample: RawImuSample(
+            version: 3,
+            gloveId: slot,
+            flags: const RawImuFlags(7, 3),
+            accelerometerRangeCode: 0,
+            gyroscopeRangeCode: 0,
+            sequence: ms ~/ 20,
+            timestampMs: ms,
+            accelerometerX: 0,
+            accelerometerY: 0,
+            accelerometerZ: 16384,
+            gyroscopeX: peak,
+            gyroscopeY: 0,
+            gyroscopeZ: 0,
+          ),
+        ));
+      }
+    }
+
+    Finder combined(String kind) => find.descendant(
+        of: find.byKey(ValueKey('Combined $kind percussion')),
+        matching: find.text('4.50 Hz'));
+    emit(0, 0, 6000);
+    await tester.pump(const Duration(seconds: 1));
+    expect(combined('ADC'), findsNothing);
+    emit(1, 0, 6000);
+    await tester.pump(const Duration(seconds: 1));
+    expect(combined('ADC'), findsOneWidget);
+    expect(combined('fused'), findsOneWidget);
+    final mainMap = find.byType(AdcGloveHeatMap).first;
+    final peerMap = find.byType(AdcGloveHeatMap).last;
+    final mainPlot = find.byKey(const ValueKey('frequency-history-0'));
+    final peerPlot = find.byKey(const ValueKey('frequency-history-1'));
+    expect(tester.getTopLeft(mainMap).dy, tester.getTopLeft(peerMap).dy);
+    expect(
+        tester.getTopLeft(mainMap).dx, lessThan(tester.getTopLeft(peerMap).dx));
+    expect(tester.getTopLeft(mainPlot).dy, tester.getTopLeft(peerPlot).dy);
+    expect(tester.getTopLeft(mainPlot).dx,
+        lessThan(tester.getTopLeft(peerPlot).dx));
+
+    Set<String> slots(String csv) => const LineSplitter()
+        .convert(csv)
+        .skip(1)
+        .map((row) => row.split(',').last)
+        .toSet();
+    final record = find.text('Record CSV');
+    final stop = find.text('Stop and save');
+    Future<void> tap(Finder finder) async {
+      await tester.ensureVisible(finder);
+      await tester.tap(finder);
+      await tester.pump();
+    }
+
+    await tap(record);
+    now = start.add(const Duration(seconds: 7));
+    for (var slot = 0; slot < 2; slot++) {
+      emit(slot, 6010, 7000);
+    }
+    await tester.pump(const Duration(seconds: 1));
+    raw[1].add(null);
+    await tester.pump();
+    expect(stop, findsOneWidget);
+    expect(combined('ADC'), findsNothing);
+    now = start.add(const Duration(seconds: 8));
+    emit(0, 7010, 8000);
+    emit(1, 0, 6000);
+    await tester.pump(const Duration(seconds: 1));
+    await tap(stop);
+    expect(slots(exports.single), {'0', '1'});
+    expect(exports.single, contains('Connection ended.'));
+
+    await tap(find.widgetWithText(FilterChip, 'Main glove'));
+    await tap(record);
+    now = start.add(const Duration(seconds: 9));
+    emit(0, 8010, 9000);
+    emit(1, 6010, 7000);
+    await tester.pump(const Duration(seconds: 1));
+    await tap(stop);
+    expect(slots(exports.last), {'1'});
+    await tap(find.textContaining('Save buffer CSV'));
+    expect(exports, hasLength(3));
+    expect(slots(exports.last), {'1'});
+
+    final gate =
+        find.bySemanticsLabel('Second glove. Vibration gate: ≥ 50 counts');
+    await tap(gate);
+    await tester.enterText(find.byType(TextFormField), '');
+    await tester.tap(find.text('Apply gate'));
+    await tester.pumpAndSettle();
+    expect(find.bySemanticsLabel('Second glove. Vibration gate: Automatic'),
+        findsOneWidget);
+    expect(find.bySemanticsLabel('Main glove. Vibration gate: ≥ 50 counts'),
+        findsOneWidget);
+
+    raw[1].add(null);
+    await tester.pump();
+    expect(combined('ADC'), findsNothing);
+    expect(combined('fused'), findsNothing);
+
+    await tester.binding.setSurfaceSize(const Size(320, 6000));
+    await tester.pump();
+    expect(
+        tester.getTopLeft(mainMap).dy, lessThan(tester.getTopLeft(peerMap).dy));
+    expect(tester.getTopLeft(mainPlot).dy,
+        lessThan(tester.getTopLeft(peerPlot).dy));
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox());
+    for (final controller in [...raw, ...adc]) {
+      unawaited(controller.close());
+    }
   });
 
   testWidgets('timed recording saves automatically and keeps a retry copy',

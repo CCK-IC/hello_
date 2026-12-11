@@ -26,6 +26,8 @@ class _FakeBlePlatform extends UniversalBlePlatform {
   bool rejectAdcRate = false;
   bool rejectImuStallRecovery = false;
   bool rejectRssiStatus = false;
+  bool supportsSlaveActions = false;
+  final relayStatuses = <int>[];
   final subscriptions = <String>[];
   final writes = <Uint8List>[];
   (String, String, String, BleOutputProperty)? lastWriteDestination;
@@ -64,9 +66,34 @@ class _FakeBlePlatform extends UniversalBlePlatform {
 
   @override
   Future<List<BleService>> discoverServices(
-          String deviceId, bool withDescriptors,
-          {DiscoverServicesPlatformConfig? platformConfig}) async =>
-      [];
+    String deviceId,
+    bool withDescriptors, {
+    DiscoverServicesPlatformConfig? platformConfig,
+  }) async =>
+      [
+        if (supportsSlaveActions)
+          BleService(BleUuids.deviceStatusService, [
+            BleCharacteristic(BleUuids.relayActionChar, [
+              CharacteristicProperty.read,
+              CharacteristicProperty.write,
+            ], []),
+          ]),
+      ];
+
+  @override
+  Future<Uint8List> readValue(
+    String deviceId,
+    String service,
+    String characteristic, {
+    Duration? timeout,
+  }) async {
+    expect(deviceId, _deviceId);
+    expect(service, BleUuids.deviceStatusService);
+    expect(characteristic, BleUuids.relayActionChar);
+    final last = writes.last;
+    final status = relayStatuses.isEmpty ? 1 : relayStatuses.removeAt(0);
+    return Uint8List.fromList([last[0], last[1], status]);
+  }
 
   @override
   Future<void> writeValue(
@@ -260,8 +287,13 @@ void main() {
     await tester.scrollUntilVisible(recover, 300,
         scrollable: find.byType(Scrollable).first);
     await tester.pumpAndSettle();
+    expect(find.text('Target glove'), findsOneWidget);
+    final slaveTarget = find.widgetWithText(ChoiceChip, 'Slave');
+    expect(tester.widget<ChoiceChip>(slaveTarget).onSelected, isNull);
     expect(
-        find.text('Commands control the main glove (Host).'), findsOneWidget);
+      find.text('Slave actions require compatible Host firmware.'),
+      findsOneWidget,
+    );
 
     final priorWrites = ble.writes.length;
     const hostControl = (
@@ -305,6 +337,108 @@ void main() {
     expect(find.textContaining('Unsupported command'), findsOneWidget);
     expect(find.text(recoverAcknowledgement), findsNothing);
   });
+
+  testWidgets(
+    'targets each Slave action and keeps the Host safe on peer loss',
+    (tester) async {
+      await tester.binding.setSurfaceSize(const Size(1200, 1800));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      final ble = _FakeBlePlatform(
+        scanResult: BleDevice(deviceId: _deviceId, name: _deviceName),
+      )..supportsSlaveActions = true;
+      await _connectDashboard(tester, ble);
+      final slaveTarget = find.widgetWithText(ChoiceChip, 'Slave');
+      final recover = find.text('Recover IMU stall (0x09)');
+      final reset = find.text('Reset DMP FIFO (0x06)');
+      final power = find.text('Power Off (0x05)');
+      Future<void> tap(Finder finder) async {
+        await tester.ensureVisible(finder);
+        await tester.tap(finder);
+        await tester.pumpAndSettle();
+      }
+
+      await tester.scrollUntilVisible(
+        slaveTarget,
+        300,
+        scrollable: find.byType(Scrollable).first,
+      );
+      expect(tester.widget<ChoiceChip>(slaveTarget).onSelected, isNull);
+      _emit(ble, BleUuids.statusChar, statusFrame(mask: 3));
+      await tester.pump(const Duration(milliseconds: 100));
+      await tap(slaveTarget);
+      expect(tester.widget<ChoiceChip>(slaveTarget).selected, isTrue);
+      final start = ble.writes.length;
+      const slaveDestination = (
+        _deviceId,
+        BleUuids.deviceStatusService,
+        BleUuids.relayActionChar,
+        BleOutputProperty.withResponse,
+      );
+
+      ble.relayStatuses.addAll([0, 1]);
+      await tester.ensureVisible(recover);
+      await tester.tap(recover);
+      await tester.pump();
+      expect(
+        find.text('Slave IMU stall recovery request acknowledged'),
+        findsNothing,
+      );
+      await tester.pump(const Duration(milliseconds: 220));
+      await tester.pumpAndSettle();
+      expect(ble.lastWriteDestination, slaveDestination);
+      expect(
+        find.text('Slave IMU stall recovery request acknowledged'),
+        findsOneWidget,
+      );
+      await tester.pump(const Duration(seconds: 2));
+      await tester.pumpAndSettle();
+
+      ble.relayStatuses.add(2);
+      await tap(reset);
+      expect(ble.lastWriteDestination, slaveDestination);
+      expect(
+        find.textContaining('Slave did not accept the action'),
+        findsOneWidget,
+      );
+      expect(
+        find.text('Slave DMP FIFO reset request acknowledged'),
+        findsNothing,
+      );
+      await tester.pump(const Duration(seconds: 2));
+      await tester.pumpAndSettle();
+
+      await tap(power);
+      expect(find.text('This will shut down the Slave glove.'), findsOneWidget);
+      expect(ble.writes.length, start + 2);
+      await tap(find.text('POWER OFF'));
+      expect(ble.lastWriteDestination, slaveDestination);
+      expect(ble.writes.skip(start), [
+        [1, 0, 0x09],
+        [2, 0, 0x06],
+        [3, 0, 0x05, 0xa5, 0x5a],
+      ]);
+
+      await tap(power);
+      _emit(ble, BleUuids.statusChar, statusFrame());
+      await tester.pump(const Duration(milliseconds: 100));
+      await tap(find.text('POWER OFF'));
+      expect(ble.writes.length, start + 3);
+      expect(tester.widget<ChoiceChip>(slaveTarget).selected, isTrue);
+      expect(
+        tester
+            .widget<OutlinedButton>(
+              find.widgetWithText(OutlinedButton, 'Power Off (0x05)'),
+            )
+            .onPressed,
+        isNull,
+      );
+      await tap(find.widgetWithText(ChoiceChip, 'Host'));
+      await tap(recover);
+      expect(ble.lastWriteDestination?.$3, BleUuids.controlChar);
+      expect(ble.writes.last, [0x09]);
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
 
   testWidgets('ADC rate is separate from the IMU and restores on reconnect',
       (tester) async {
@@ -572,7 +706,7 @@ void main() {
 
   testWidgets('analysis settings survive returning to the dashboard',
       (tester) async {
-    await tester.binding.setSurfaceSize(const Size(1200, 2400));
+    await tester.binding.setSurfaceSize(const Size(1200, 3600));
     addTearDown(() => tester.binding.setSurfaceSize(null));
     await _connectDashboard(
       tester,
@@ -597,7 +731,7 @@ void main() {
     }
 
     Future<void> setGate(String counts) async {
-      final gate = find.text('Vibration gate: ≥ 50 counts');
+      final gate = find.text('Vibration gate: ≥ 50 counts').first;
       await tester.ensureVisible(gate);
       await tester.tap(gate);
       await tester.pumpAndSettle();
@@ -925,7 +1059,7 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('analysis and CSV use the selected glove and keep its identity',
+  testWidgets('raw CSV uses its chosen glove and analysis receives both gloves',
       (tester) async {
     await tester.binding.setSurfaceSize(const Size(1200, 2400));
     addTearDown(() => tester.binding.setSurfaceSize(null));
@@ -971,17 +1105,45 @@ void main() {
 
     await tester.tap(find.byTooltip('Analyze IMU data'));
     await tester.pumpAndSettle();
-    expect(find.text('Second glove · live sensors'), findsOneWidget);
-    final map = find.byType(AdcGloveHeatMap);
+    expect(find.text('Glove analysis'), findsOneWidget);
+    final mainMap = find.byType(AdcGloveHeatMap).first;
+    final peerMap = find.byType(AdcGloveHeatMap).last;
+    final swapHands = find.widgetWithText(SwitchListTile, 'Swap glove hands');
+    expect(tester.widget<SwitchListTile>(swapHands).value, isFalse);
+    expect(tester.widget<AdcGloveHeatMap>(mainMap).hand, GloveHand.right);
+    expect(tester.widget<AdcGloveHeatMap>(peerMap).hand, GloveHand.left);
+    expect(find.text('Host glove · Right hand'), findsOneWidget);
+    expect(find.text('Slave glove · Left hand'), findsOneWidget);
+    expect(tester.getTopLeft(mainMap).dy, tester.getTopLeft(peerMap).dy);
+    expect(
+        tester.getTopLeft(mainMap).dx, lessThan(tester.getTopLeft(peerMap).dx));
     _emit(ble, BleUuids.auxiliaryChar, _batch(3, [0]));
     await tester.pump(const Duration(milliseconds: 60));
-    expect(tester.widget<AdcGloveHeatMap>(map).sample, isNull);
+    expect(tester.widget<AdcGloveHeatMap>(mainMap).sample?.gloveId, 0);
+    expect(tester.widget<AdcGloveHeatMap>(peerMap).sample, isNull);
     _emit(ble, BleUuids.auxiliaryChar, _batch(3, [0], mask: 2));
     await tester.pump(const Duration(milliseconds: 60));
-    expect(tester.widget<AdcGloveHeatMap>(map).sample?.gloveId, 1);
+    expect(tester.widget<AdcGloveHeatMap>(peerMap).sample?.gloveId, 1);
+    await tester.ensureVisible(swapHands);
+    await tester.tap(swapHands);
+    await tester.pumpAndSettle();
+    expect(tester.widget<AdcGloveHeatMap>(mainMap).hand, GloveHand.left);
+    expect(tester.widget<AdcGloveHeatMap>(peerMap).hand, GloveHand.right);
+    expect(find.text('Host glove · Left hand'), findsOneWidget);
+    expect(find.text('Slave glove · Right hand'), findsOneWidget);
+    expect(tester.widget<AdcGloveHeatMap>(mainMap).sample?.gloveId, 0);
+    expect(tester.widget<AdcGloveHeatMap>(peerMap).sample?.gloveId, 1);
     _emit(ble, BleUuids.statusChar, statusFrame());
     await tester.pump(const Duration(milliseconds: 60));
-    expect(tester.widget<AdcGloveHeatMap>(map).sample, isNull);
+    expect(tester.widget<AdcGloveHeatMap>(mainMap).sample?.gloveId, 0);
+    expect(tester.widget<AdcGloveHeatMap>(peerMap).sample, isNull);
+    await tester.pageBack();
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('Analyze IMU data'));
+    await tester.pumpAndSettle();
+    expect(tester.widget<SwitchListTile>(swapHands).value, isTrue);
+    expect(tester.widget<AdcGloveHeatMap>(mainMap).hand, GloveHand.left);
+    expect(tester.widget<AdcGloveHeatMap>(peerMap).hand, GloveHand.right);
     await tester.pumpWidget(const SizedBox.shrink());
     expect(tester.takeException(), isNull);
   });
@@ -1213,7 +1375,7 @@ void main() {
 
   testWidgets('analysis uses local IMU and ADC rows from v3 BLE batches',
       (tester) async {
-    await tester.binding.setSurfaceSize(const Size(1200, 2000));
+    await tester.binding.setSurfaceSize(const Size(1200, 3600));
     addTearDown(() => tester.binding.setSurfaceSize(null));
     final ble = _FakeBlePlatform();
     await _connectDashboard(tester, ble);
@@ -1255,7 +1417,7 @@ void main() {
     emitSignal(1, 0, 151, 40, impact);
     emitSignal(3, 0, 601, 10, (timeMs) => 500 + impact(timeMs));
     await tester.pump(const Duration(seconds: 1));
-    expect(find.text('Observed sample rate: 25.0 Hz'), findsOneWidget);
+    expect(find.text('Observed sample rate: 25.0 Hz'), findsNWidgets(2));
     final adc = find.byKey(const ValueKey('frequency-result-adcPercussion'));
     final fused =
         find.byKey(const ValueKey('frequency-result-fusedPercussion'));
@@ -1263,15 +1425,15 @@ void main() {
         find.descendant(of: card, matching: find.text('2.00 Hz'));
     expect(peakIn(adc), findsNothing); // The default input is flat.
     expect(peakIn(fused), findsNothing);
-    await tester.ensureVisible(find.text('Channel 1'));
-    await tester.tap(find.text('Channel 1'));
+    await tester.ensureVisible(find.text('Channel 1').first);
+    await tester.tap(find.text('Channel 1').first);
     await tester.pumpAndSettle();
     await tester.tap(find.text('Channel 2').last);
     await tester.pumpAndSettle();
     await tester.pump(const Duration(seconds: 1));
     expect(peakIn(adc), findsOneWidget);
     expect(peakIn(fused), findsOneWidget);
-    final chart = find.byType(FrequencyHistoryChart);
+    final chart = find.byKey(const ValueKey('frequency-history-0'));
     await tester.scrollUntilVisible(chart, 300,
         scrollable: find.byType(Scrollable).last);
     final plot = tester.widget<FrequencyHistoryChart>(chart);
@@ -1317,7 +1479,7 @@ void main() {
     expectVibrationNearEight();
 
     Future<void> setGate(String current, String value) async {
-      final gate = find.text(current);
+      final gate = find.text(current).first;
       await tester.ensureVisible(gate);
       await tester.tap(gate);
       await tester.pumpAndSettle();

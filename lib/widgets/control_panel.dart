@@ -2,7 +2,7 @@ import 'package:flutter/material.dart';
 import '../models/protocol.dart';
 
 const double defaultRequestedRateHz = 45;
-const double defaultRequestedAdcRateHz = 100;
+const double defaultRequestedAdcRateHz = 45;
 
 /// The slow-mode write succeeded, but restoring the selected rate failed.
 /// Throw only after the first write completes successfully.
@@ -46,16 +46,28 @@ class ControlPanelController extends ChangeNotifier {
   double _savedAdcRate = defaultRequestedAdcRateHz;
   int? _lastAdcRateSetByApp;
   int _connectionGeneration = 0;
+  bool _targetSlave = false;
+  bool _sending = false;
 
   /// Last rate successfully sent on the current connection.
   int? get lastRateSetByApp => _lastRateSetByApp;
 
-  /// Start tracking a new connection without changing the user selections.
+  /// Reset connection-specific rates and the action target for a new link.
   void clearLastRateSet() {
     _connectionGeneration++;
-    if (_lastRateSetByApp == null && _lastAdcRateSetByApp == null) return;
+    final changed = _lastRateSetByApp != null ||
+        _lastAdcRateSetByApp != null ||
+        _targetSlave ||
+        _sending;
+    _targetSlave = false;
+    _sending = false;
     _lastRateSetByApp = null;
     _lastAdcRateSetByApp = null;
+    if (changed) notifyListeners();
+  }
+
+  void _setSending(bool value) {
+    _sending = value;
     notifyListeners();
   }
 
@@ -157,7 +169,8 @@ class ControlPanel extends StatefulWidget {
   final Future<void> Function(BleControlCommand cmd) onSendCommand;
   final List<String> commandHistory;
   final int? initialRateHz;
-  final bool mainGloveOnly;
+  final bool slaveConnected;
+  final Future<void> Function(GloveActionCommand command)? onSendSlaveAction;
 
   /// If supplied, the owner retains and disposes this controller.
   final ControlPanelController? controller;
@@ -168,7 +181,8 @@ class ControlPanel extends StatefulWidget {
     required this.commandHistory,
     this.initialRateHz,
     this.controller,
-    this.mainGloveOnly = false,
+    this.slaveConnected = false,
+    this.onSendSlaveAction,
   });
 
   @override
@@ -177,7 +191,11 @@ class ControlPanel extends StatefulWidget {
 
 class _ControlPanelState extends State<ControlPanel> {
   late ControlPanelController _controller;
-  bool _sending = false;
+  bool get _sending => _controller._sending;
+  bool get _targetSlave => _controller._targetSlave;
+
+  bool get _canSendSlave =>
+      widget.slaveConnected && widget.onSendSlaveAction != null;
 
   @override
   void initState() {
@@ -214,9 +232,12 @@ class _ControlPanelState extends State<ControlPanel> {
     super.dispose();
   }
 
-  void _send(BleControlCommand cmd,
-      {void Function(Object? error)? onComplete,
-      String? acknowledgement}) async {
+  void _send(
+    BleControlCommand cmd, {
+    void Function(Object? error)? onComplete,
+    String? acknowledgement,
+    Future<void> Function()? send,
+  }) async {
     if (_sending) return;
     // Another slider may be in the middle of a drag when a command starts.
     // Discard that unsent preview before disabling the controls.
@@ -232,9 +253,9 @@ class _ControlPanelState extends State<ControlPanel> {
     final controller = _controller;
     final generation = controller._connectionGeneration;
     final restoredRate = controller.requestedRate.toInt();
-    setState(() => _sending = true);
+    controller._setSending(true);
     try {
-      await widget.onSendCommand(cmd);
+      await (send == null ? widget.onSendCommand(cmd) : send());
       if (!controller._disposed &&
           generation == controller._connectionGeneration) {
         onComplete?.call(null);
@@ -246,28 +267,42 @@ class _ControlPanelState extends State<ControlPanel> {
           controller.markRateRestored(restoredRate);
         }
       }
-      if (!mounted) return;
+      if (!mounted ||
+          !identical(_controller, controller) ||
+          generation != controller._connectionGeneration) {
+        return;
+      }
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
-            content: Text(acknowledgement ?? "Sent: ${cmd.name}"),
-            duration: const Duration(seconds: 1)),
+          content: Text(acknowledgement ?? "Sent: ${cmd.name}"),
+          duration: const Duration(seconds: 1),
+        ),
       );
     } catch (e) {
       if (!controller._disposed &&
           generation == controller._connectionGeneration) {
         onComplete?.call(e);
       }
-      if (!mounted) return;
+      if (!mounted ||
+          !identical(_controller, controller) ||
+          generation != controller._connectionGeneration) {
+        return;
+      }
       final colors = Theme.of(context).colorScheme;
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
-          content: Text('Failed: $e',
-              style: TextStyle(color: colors.onErrorContainer)),
+          content: Text(
+            'Failed: $e',
+            style: TextStyle(color: colors.onErrorContainer),
+          ),
           backgroundColor: colors.errorContainer,
         ),
       );
     } finally {
-      if (mounted) setState(() => _sending = false);
+      if (!controller._disposed &&
+          generation == controller._connectionGeneration) {
+        controller._setSending(false);
+      }
     }
   }
 
@@ -354,16 +389,35 @@ class _ControlPanelState extends State<ControlPanel> {
     });
   }
 
-  void _confirmPowerOff() {
-    showDialog(
+  void _sendAction(GloveActionCommand command, {required bool slave}) {
+    final relay = widget.onSendSlaveAction;
+    if (slave && (!_canSendSlave || relay == null)) return;
+    final target = slave ? 'Slave' : 'Host';
+    final action = switch (command) {
+      RecoverImuStallCommand() => 'IMU stall recovery',
+      ResetImuFifoCommand() => 'DMP FIFO reset',
+      PowerOffCommand() => 'power off',
+    };
+    _send(
+      command,
+      acknowledgement: '$target $action request acknowledged',
+      send: slave ? () => relay!(command) : null,
+    );
+  }
+
+  Future<void> _confirmPowerOff() async {
+    final slave = _targetSlave;
+    final controller = _controller;
+    final generation = controller._connectionGeneration;
+    final confirmed = await showDialog<bool>(
       context: context,
       builder: (ctx) {
         final colors = Theme.of(ctx).colorScheme;
         return AlertDialog(
           scrollable: true,
           title: const Text('Confirm Power Off'),
-          content: const Text(
-            'This command (0x05 A5 5A) will shut down the peripheral. Proceed?',
+          content: Text(
+            'This will shut down the ${slave ? 'Slave' : 'Host'} glove.',
           ),
           actions: [
             TextButton(
@@ -375,16 +429,19 @@ class _ControlPanelState extends State<ControlPanel> {
                 backgroundColor: colors.error,
                 foregroundColor: colors.onError,
               ),
-              onPressed: () {
-                Navigator.pop(ctx);
-                _send(PowerOffCommand());
-              },
+              onPressed: () => Navigator.pop(ctx, true),
               child: const Text('POWER OFF'),
             ),
           ],
         );
       },
     );
+    if (confirmed == true &&
+        mounted &&
+        identical(_controller, controller) &&
+        controller._connectionGeneration == generation) {
+      _sendAction(PowerOffCommand(), slave: slave);
+    }
   }
 
   Widget _buildSlider({
@@ -463,6 +520,7 @@ class _ControlPanelState extends State<ControlPanel> {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final colors = theme.colorScheme;
+    final actionsEnabled = !_sending && (!_targetSlave || _canSendSlave);
     final actionStyle = OutlinedButton.styleFrom(
       minimumSize: const Size(0, 48),
       visualDensity: VisualDensity.standard,
@@ -481,10 +539,10 @@ class _ControlPanelState extends State<ControlPanel> {
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
             heading('Control Commands', theme.textTheme.titleLarge),
-            if (widget.mainGloveOnly)
-              const Text('Commands control the main glove (Host).'),
             const SizedBox(height: 12),
             heading('Stream settings', theme.textTheme.titleMedium),
+            if (widget.slaveConnected || widget.onSendSlaveAction != null)
+              const Text('Stream settings apply to the Host glove.'),
             const SizedBox(height: 8),
             LayoutBuilder(
               builder: (context, constraints) {
@@ -532,6 +590,33 @@ class _ControlPanelState extends State<ControlPanel> {
             const Divider(height: 24),
             heading('Device actions', theme.textTheme.titleMedium),
             const SizedBox(height: 8),
+            const Text('Target glove'),
+            Wrap(
+              spacing: 8,
+              children: [
+                ChoiceChip(
+                  label: const Text('Host'),
+                  selected: !_targetSlave,
+                  onSelected: _sending
+                      ? null
+                      : (_) => setState(() => _controller._targetSlave = false),
+                ),
+                ChoiceChip(
+                  label: const Text('Slave'),
+                  selected: _targetSlave,
+                  onSelected: _sending || !_canSendSlave
+                      ? null
+                      : (_) => setState(() => _controller._targetSlave = true),
+                ),
+              ],
+            ),
+            if (!_canSendSlave)
+              Text(
+                widget.onSendSlaveAction == null
+                    ? 'Slave actions require compatible Host firmware.'
+                    : 'Connect the Slave glove to enable its actions.',
+              ),
+            const SizedBox(height: 8),
             Wrap(
               spacing: 8,
               runSpacing: 8,
@@ -540,32 +625,31 @@ class _ControlPanelState extends State<ControlPanel> {
                   style: actionStyle,
                   icon: const Icon(Icons.build_outlined),
                   label: const Text('Recover IMU stall (0x09)'),
-                  onPressed: _sending
-                      ? null
-                      : () => _send(
+                  onPressed: actionsEnabled
+                      ? () => _sendAction(
                             RecoverImuStallCommand(),
-                            acknowledgement:
-                                'Host IMU stall recovery request acknowledged',
-                          ),
+                            slave: _targetSlave,
+                          )
+                      : null,
                 ),
                 OutlinedButton.icon(
                   style: actionStyle,
                   icon: const Icon(Icons.refresh),
                   label: const Text('Reset DMP FIFO (0x06)'),
-                  onPressed: _sending
-                      ? null
-                      : () => _send(
+                  onPressed: actionsEnabled
+                      ? () => _sendAction(
                             ResetImuFifoCommand(),
-                            acknowledgement:
-                                'Host DMP FIFO reset request acknowledged',
-                          ),
+                            slave: _targetSlave,
+                          )
+                      : null,
                 ),
                 OutlinedButton.icon(
                   style: actionStyle.merge(
-                      OutlinedButton.styleFrom(foregroundColor: colors.error)),
+                    OutlinedButton.styleFrom(foregroundColor: colors.error),
+                  ),
                   icon: const Icon(Icons.power_settings_new),
                   label: const Text('Power Off (0x05)'),
-                  onPressed: _sending ? null : _confirmPowerOff,
+                  onPressed: actionsEnabled ? _confirmPowerOff : null,
                 ),
               ],
             ),

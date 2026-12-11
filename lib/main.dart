@@ -16,6 +16,7 @@ import "models/subscription_operation_gate.dart";
 import "models/raw_stream_watchdog.dart";
 import "widgets/raw_imu_chart.dart";
 import "widgets/adc_chart.dart";
+import 'widgets/app_bar_version_title.dart';
 import "widgets/device_status_top_bar.dart";
 import "widgets/imu_analysis_page.dart";
 import 'widgets/control_panel.dart';
@@ -156,6 +157,8 @@ class _BleImuAppState extends State<BleImuApp> {
   _GloveStreams get _secondGlove => _gloves[1];
   int _lastSessionId = 0;
   int _connectionEpoch = 0;
+  bool _supportsSlaveActions = false;
+  int _relayActionId = 0;
   Timer? _diagnosticsTimer;
   Timer? _uiRefreshTimer;
   Timer? _scanTimer;
@@ -376,6 +379,7 @@ class _BleImuAppState extends State<BleImuApp> {
 
   void _resetIngress() {
     _connectionEpoch++;
+    _supportsSlaveActions = false;
     _peerSeen = false;
     _rssiRequested = false;
     _resetRawIngress();
@@ -738,13 +742,27 @@ class _BleImuAppState extends State<BleImuApp> {
       await Future<void>.delayed(_gattDelay);
       _ensureSetupConnected();
 
-      await UniversalBle.discoverServices(
+      final services = await UniversalBle.discoverServices(
         deviceId,
         timeout: _isWindows
             ? const Duration(seconds: 20)
             : const Duration(seconds: 12),
       );
       _ensureSetupConnected();
+      _supportsSlaveActions = services.any(
+        (service) =>
+            service.uuid == BleUuids.deviceStatusService &&
+            service.characteristics.any(
+              (characteristic) =>
+                  characteristic.uuid == BleUuids.relayActionChar &&
+                  characteristic.properties.contains(
+                    CharacteristicProperty.read,
+                  ) &&
+                  characteristic.properties.contains(
+                    CharacteristicProperty.write,
+                  ),
+            ),
+      );
 
       debugPrint("BLE: service discovery completed");
 
@@ -1133,22 +1151,86 @@ class _BleImuAppState extends State<BleImuApp> {
       }
     }
 
+    _logCommand(cmd is GloveActionCommand ? '${cmd.name} · Host' : cmd.name);
+  }
+
+  Future<void> _sendSlaveAction(GloveActionCommand command) async {
+    final deviceId = _connectedDevice?.deviceId;
+    if (deviceId == null || !_linkConnected || !_secondGlove.discovered) {
+      throw StateError('Slave glove disconnected');
+    }
+    if (!_supportsSlaveActions) {
+      throw StateError('Slave actions require compatible Host firmware');
+    }
+
+    final connectionEpoch = _connectionEpoch;
+    final requestId = _relayActionId = _relayActionId % 0xffff + 1;
+    final payload = command.serialize();
+    final request = Uint8List(payload.length + 2)..setAll(2, payload);
+    ByteData.sublistView(request).setUint16(0, requestId, Endian.little);
+    await UniversalBle.write(
+      deviceId,
+      BleUuids.deviceStatusService,
+      BleUuids.relayActionChar,
+      request,
+      withoutResponse: false,
+      timeout: const Duration(seconds: 5),
+    );
+    for (var attempt = 0; attempt < 25; attempt++) {
+      if (attempt != 0) {
+        await Future<void>.delayed(const Duration(milliseconds: 200));
+      }
+      if (!mounted || !_linkConnected || _connectionEpoch != connectionEpoch) {
+        throw StateError('Host disconnected before the Slave responded');
+      }
+      final response = await UniversalBle.read(
+        deviceId,
+        BleUuids.deviceStatusService,
+        BleUuids.relayActionChar,
+        timeout: const Duration(seconds: 2),
+      );
+      if (!mounted || !_linkConnected || _connectionEpoch != connectionEpoch) {
+        throw StateError('Host disconnected before the Slave responded');
+      }
+      if (response.length != 3) {
+        throw StateError('Invalid response from the Host relay');
+      }
+      if (ByteData.sublistView(response).getUint16(0, Endian.little) !=
+          requestId) {
+        continue;
+      }
+      switch (response[2]) {
+        case 0:
+          continue;
+        case 1:
+          _logCommand('${command.name} · Slave');
+          return;
+        case 2:
+          throw StateError('Slave did not accept the action');
+        case 3:
+          throw StateError(
+              'Slave disconnected before confirming the action. Check the glove.');
+        default:
+          throw StateError('Invalid status from the Host relay');
+      }
+    }
+    throw TimeoutException('No acknowledgement from the Slave glove');
+  }
+
+  void _logCommand(String name) {
     if (!mounted) return;
-    setState(() {
-      _commandHistory.add(
-          "[${DateTime.now().toIso8601String().substring(11, 19)}] ${cmd.name}");
-    });
+    final time = DateTime.now().toIso8601String().substring(11, 19);
+    setState(() => _commandHistory.add('[$time] $name'));
   }
 
   @override
   Widget build(BuildContext context) {
     final device = _connectedDevice;
-    final glove = _selectedGlove;
-    final gloveLabel = _secondGlove.discovered ? glove.label : null;
+    final mainGlove = _gloves.first;
     final textScaler = MediaQuery.textScalerOf(context);
     return Scaffold(
       appBar: AppBar(
-        title: const Text(BleImuMonitor.title),
+        title: const AppBarVersionTitle(title: BleImuMonitor.title),
         bottom: device != null || _connecting
             ? DeviceStatusTopBar(
                 listenable: _deviceStatuses,
@@ -1176,13 +1258,18 @@ class _BleImuAppState extends State<BleImuApp> {
               onPressed: () => Navigator.of(context).push(
                 MaterialPageRoute<void>(
                   builder: (_) => ImuAnalysisPage(
-                    samples: glove.analysisRaw.stream,
-                    adcSamples: glove.analysisAdc.stream,
-                    settings: glove.analysisSettings,
+                    samples: mainGlove.analysisRaw.stream,
+                    adcSamples: mainGlove.analysisAdc.stream,
+                    settings: mainGlove.analysisSettings,
+                    peer: ImuAnalysisPeer(
+                      samples: _secondGlove.analysisRaw.stream,
+                      adcSamples: _secondGlove.analysisAdc.stream,
+                      settings: _secondGlove.analysisSettings,
+                    ),
                     deviceStatus: _deviceStatuses,
-                    gloveLabel: gloveLabel,
-                    gloveSlot: glove.slot,
+                    gloveSlot: mainGlove.slot,
                     deviceId: device.deviceId,
+                    saveCsv: widget.saveCsv,
                   ),
                 ),
               ),
@@ -1307,7 +1394,8 @@ class _BleImuAppState extends State<BleImuApp> {
           onSendCommand: _sendCommand,
           commandHistory: _commandHistory,
           controller: _controlPanelController,
-          mainGloveOnly: bothGloves,
+          slaveConnected: bothGloves,
+          onSendSlaveAction: _supportsSlaveActions ? _sendSlaveAction : null,
         ),
       ],
     );

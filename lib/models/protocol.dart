@@ -8,6 +8,7 @@ class BleUuids {
       "8f7c0020-4f54-4d55-8000-5849414f494d";
   static const String statusChar = "8f7c0021-4f54-4d55-8000-5849414f494d";
   static const String controlChar = "8f7c0022-4f54-4d55-8000-5849414f494d";
+  static const String relayActionChar = "8f7c0023-4f54-4d55-8000-5849414f494d";
   static const String auxiliaryService = "8f7c0010-4f54-4d55-8000-5849414f494d";
   static const String auxiliaryChar = "8f7c0011-4f54-4d55-8000-5849414f494d";
   static const String batteryService = "0000180f-0000-1000-8000-00805f9b34fb";
@@ -593,21 +594,23 @@ class SetSlowModeCommand extends BleControlCommand {
   Uint8List serialize() => Uint8List.fromList([0x04, enable ? 0x01 : 0x00]);
 }
 
-class PowerOffCommand extends BleControlCommand {
+sealed class GloveActionCommand extends BleControlCommand {}
+
+class PowerOffCommand extends GloveActionCommand {
   @override
   String get name => "Request Power-Off";
   @override
   Uint8List serialize() => Uint8List.fromList([0x05, 0xA5, 0x5A]);
 }
 
-class ResetImuFifoCommand extends BleControlCommand {
+class ResetImuFifoCommand extends GloveActionCommand {
   @override
   String get name => 'Request DMP FIFO Reset';
   @override
   Uint8List serialize() => Uint8List.fromList([0x06]);
 }
 
-class RecoverImuStallCommand extends BleControlCommand {
+class RecoverImuStallCommand extends GloveActionCommand {
   @override
   String get name => 'Request IMU Stall Recovery';
   @override

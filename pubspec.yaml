@@ -1,11 +1,11 @@
 name: ble_imu_visualizer
 description: High-performance BLE IMU Monitor & 3D Attitude Visualizer
 publish_to: "none"
-version: 2.1.0+11
+version: 2.2.0+12
 
 environment:
-  sdk: ">=3.3.0 <4.0.0"
-  flutter: ">=3.19.0"
+  sdk: ">=3.10.0 <4.0.0"
+  flutter: ">=3.38.1"
 
 dependencies:
   flutter:
@@ -13,6 +13,7 @@ dependencies:
   universal_ble: 3.1.1 # Supports Android 8.1+ (API 27) and Web (Web Bluetooth)
   collection: ^1.18.0
   file_saver: ^0.3.1
+  package_info_plus: ^10.2.2
 
 dev_dependencies:
   flutter_test:

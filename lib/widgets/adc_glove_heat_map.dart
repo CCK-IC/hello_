@@ -7,6 +7,7 @@ import '../models/adc_history.dart';
 
 const _maxCount = 4095;
 const _midCount = 63; // log(1 + 63) is half of log(1 + 4095).
+const _viewBoxSize = 100.0;
 const _heatColors = [
   Color(0xFF440154),
   Color(0xFF3B528B),
@@ -26,12 +27,19 @@ const _regions = [
   _GloveRegion('Lower palm, thumb side', Offset(59, 77)),
 ];
 
-/// Shows raw ADC counts on a palm-facing glove with the thumb on the right.
+enum GloveHand { left, right }
+
+/// Shows raw ADC counts on a palm-facing glove.
 /// Supply the latest fresh sample, or null when no fresh reading is available.
 class AdcGloveHeatMap extends StatelessWidget {
-  const AdcGloveHeatMap({super.key, required this.sample});
+  const AdcGloveHeatMap({
+    super.key,
+    required this.sample,
+    this.hand = GloveHand.right,
+  });
 
   final AdcSample? sample;
+  final GloveHand hand;
 
   @override
   Widget build(BuildContext context) {
@@ -145,8 +153,12 @@ class AdcGloveHeatMap extends StatelessWidget {
                 child: AspectRatio(
                   aspectRatio: 1,
                   child: CustomPaint(
-                    painter:
-                        _GlovePainter(counts, scheme, readingStyle.fontFamily),
+                    painter: _GlovePainter(
+                      counts,
+                      scheme,
+                      readingStyle.fontFamily,
+                      hand,
+                    ),
                   ),
                 ),
               ),
@@ -241,11 +253,12 @@ class _GloveRegion {
 }
 
 class _GlovePainter extends CustomPainter {
-  _GlovePainter(this.counts, this.scheme, this.fontFamily);
+  _GlovePainter(this.counts, this.scheme, this.fontFamily, this.hand);
 
   final List<int?> counts;
   final ColorScheme scheme;
   final String? fontFamily;
+  final GloveHand hand;
 
   // A square 100-unit view box keeps centers on the attachment's normalized
   // positions and the sensor marks the same shape at every display width.
@@ -299,6 +312,12 @@ class _GlovePainter extends CustomPainter {
     ..moveTo(83, 61)
     ..lineTo(86, 65);
 
+  static final _reflection = Matrix4.identity()
+    ..setEntry(0, 0, -1)
+    ..setEntry(0, 3, _viewBoxSize);
+  static final _leftSilhouette = _silhouette.transform(_reflection.storage);
+  static final _leftSeams = _seams.transform(_reflection.storage);
+
   static Color _heatColor(int count) {
     final fraction =
         math.log(1 + count.clamp(0, _maxCount)) / math.log(1 + _maxCount);
@@ -312,26 +331,31 @@ class _GlovePainter extends CustomPainter {
 
   @override
   void paint(Canvas canvas, Size size) {
+    final isLeft = hand == GloveHand.left;
+    final silhouette = isLeft ? _leftSilhouette : _silhouette;
     canvas.save();
-    canvas.scale(size.width / 100);
+    canvas.scale(size.width / _viewBoxSize);
     final fill = Paint()..color = scheme.surfaceContainerLow;
     final outline = Paint()
       ..color = scheme.outline
       ..style = PaintingStyle.stroke
       ..strokeWidth = 0.6;
-    canvas.drawPath(_silhouette, fill);
-    canvas.drawPath(_silhouette, outline);
+    canvas.drawPath(silhouette, fill);
+    canvas.drawPath(silhouette, outline);
     outline
       ..color = scheme.outlineVariant
       ..strokeCap = StrokeCap.round;
-    canvas.drawPath(_seams, outline);
+    canvas.drawPath(isLeft ? _leftSeams : _seams, outline);
 
     outline.color = scheme.outline;
     for (var i = 0; i < _regions.length; i++) {
       final region = _regions[i];
       final count = counts[i];
+      final center = isLeft
+          ? Offset(_viewBoxSize - region.center.dx, region.center.dy)
+          : region.center;
       final rect = Rect.fromCenter(
-        center: region.center,
+        center: center,
         width: region.size.width,
         height: region.size.height,
       );
@@ -354,7 +378,7 @@ class _GlovePainter extends CustomPainter {
         ),
         textDirection: TextDirection.ltr,
       )..layout();
-      number.paint(canvas, region.center - number.size.center(Offset.zero));
+      number.paint(canvas, center - number.size.center(Offset.zero));
       number.dispose();
     }
     canvas.restore();
@@ -362,6 +386,7 @@ class _GlovePainter extends CustomPainter {
 
   @override
   bool shouldRepaint(covariant _GlovePainter oldDelegate) =>
+      hand != oldDelegate.hand ||
       scheme != oldDelegate.scheme ||
       fontFamily != oldDelegate.fontFamily ||
       !listEquals(counts, oldDelegate.counts);

@@ -13,6 +13,7 @@ import '../models/frequency_recording_csv.dart';
 import '../models/imu_frequency_analysis.dart';
 import '../models/raw_imu_history.dart';
 import 'adc_glove_heat_map.dart';
+import 'app_bar_version_title.dart';
 import 'device_status_top_bar.dart';
 import 'frequency_history_chart.dart';
 
@@ -29,11 +30,23 @@ class ImuAnalysisSettings {
   Duration _chartPeriod = const Duration(seconds: 10);
   Duration _historyRetention = const Duration(minutes: 10);
   Duration _recordingPeriod = const Duration(seconds: 10);
+  final _recordingSlots = <int>{0, 1};
+  bool _swapGloveHands = false;
   int _adcChannel = 0;
-  final _adcHighThresholds = <int, int>{};
+  final _adcHighThresholds = <int, int?>{};
 }
 
-/// Live, session-scoped analysis of one connected glove.
+/// Independent data streams and ADC preferences for the relayed glove.
+class ImuAnalysisPeer {
+  const ImuAnalysisPeer(
+      {required this.samples, this.adcSamples, this.settings});
+
+  final Stream<RawImuHistoryPoint?> samples;
+  final Stream<AdcHistoryPoint?>? adcSamples;
+  final ImuAnalysisSettings? settings;
+}
+
+/// Live, session-scoped analysis of the connected glove and its peer.
 /// A null event clears the current session.
 class ImuAnalysisPage extends StatefulWidget {
   const ImuAnalysisPage({
@@ -43,6 +56,7 @@ class ImuAnalysisPage extends StatefulWidget {
     this.settings,
     this.deviceStatus,
     this.gloveLabel,
+    this.peer,
     this.gloveSlot,
     this.deviceId,
     this.clock,
@@ -56,6 +70,7 @@ class ImuAnalysisPage extends StatefulWidget {
   final ImuAnalysisSettings? settings;
   final ValueListenable<GloveStatusSnapshot>? deviceStatus;
   final String? gloveLabel;
+  final ImuAnalysisPeer? peer;
   final int? gloveSlot;
   final String? deviceId;
 
@@ -70,31 +85,67 @@ class ImuAnalysisPage extends StatefulWidget {
   State<ImuAnalysisPage> createState() => _ImuAnalysisPageState();
 }
 
+class _GloveAnalysis {
+  _GloveAnalysis(this.slot, this.settings, Duration retention)
+      : history = FrequencyHistory(retention: retention);
+
+  final int slot;
+  final ImuAnalysisSettings settings;
+  final FrequencyHistory history;
+  final points = <RawImuHistoryPoint>[];
+  final adcPoints = ListQueue<AdcHistoryPoint>();
+  final heatMapSample = ValueNotifier<AdcSample?>(null);
+  Timer? heatMapTimer;
+  StreamSubscription<RawImuHistoryPoint?>? rawSubscription;
+  StreamSubscription<AdcHistoryPoint?>? adcSubscription;
+  DateTime? lastArrival;
+  DateTime? lastAdcArrival;
+  RawImuHistoryPoint? lastLoggedSample;
+  AdcHistoryPoint? lastLoggedAdc;
+  ImuFrequencyAnalysis? analysis;
+  ImuFrequencyAnalysis? adcAnalysis;
+  ImuFrequencyAnalysis? fusedAnalysis;
+  var adcSeen = false;
+  var adcEpoch = 0;
+  var gapLogged = false;
+  var streamEnded = false;
+  int get adcChannel => settings._adcChannel;
+  int get activeChannels =>
+      adcPoints.isEmpty ? 8 : adcPoints.last.sample.activeChannelCount;
+  int? get adcHighThreshold =>
+      settings._adcHighThresholds.containsKey(adcChannel)
+          ? settings._adcHighThresholds[adcChannel]
+          : 50;
+
+  void dispose() {
+    heatMapTimer?.cancel();
+    rawSubscription?.cancel();
+    adcSubscription?.cancel();
+    heatMapSample.dispose();
+  }
+}
+
 class _ImuAnalysisPageState extends State<ImuAnalysisPage> {
   static const _staleAfter = Duration(seconds: 3);
   static const _retention = Duration(seconds: 12);
   static const _maxSamples = 4096;
 
-  final _points = <RawImuHistoryPoint>[];
-  final _adcPoints = ListQueue<AdcHistoryPoint>();
-  final _heatMapSample = ValueNotifier<AdcSample?>(null);
-  Timer? _heatMapTimer;
   late final _settings = widget.settings ?? ImuAnalysisSettings();
-  late final _frequencyHistory =
-      FrequencyHistory(retention: _settings._historyRetention);
-  final _recordedFrequency = <FrequencyHistoryPoint>[];
+  late final _main = _GloveAnalysis(
+      widget.gloveSlot ?? 0, _settings, _settings._historyRetention);
+  late final _peer = _GloveAnalysis(
+      1,
+      widget.peer?.settings ?? ImuAnalysisSettings(),
+      _settings._historyRetention);
+  List<_GloveAnalysis> get _gloves => [_main, if (widget.peer != null) _peer];
+  final _recordedFrequency = <int, List<FrequencyHistoryPoint>>{};
+  int get _recordedCount =>
+      _recordedFrequency.values.fold(0, (total, rows) => total + rows.length);
+  Set<int> _activeRecordingSlots = {};
   DateTime? _recordingStartedAt;
   Timer? _recordingTimer;
   bool _recording = false;
   bool _saving = false;
-  RawImuHistoryPoint? _lastLoggedSample;
-  AdcHistoryPoint? _lastLoggedAdc;
-  bool _adcSeen = false;
-  int? get _adcHighThreshold =>
-      _settings._adcHighThresholds[_settings._adcChannel] ??
-      50; //default threshold
-  int _adcEpoch = 0;
-  bool _gapLogged = false;
   late final _lowerMin =
       TextEditingController(text: _settings._bands[0].minHz.toString());
   late final _lowerMax =
@@ -103,23 +154,19 @@ class _ImuAnalysisPageState extends State<ImuAnalysisPage> {
       TextEditingController(text: _settings._bands[1].minHz.toString());
   late final _upperMax =
       TextEditingController(text: _settings._bands[1].maxHz.toString());
-  StreamSubscription<RawImuHistoryPoint?>? _subscription;
-  StreamSubscription<AdcHistoryPoint?>? _adcSubscription;
   Timer? _timer;
-  DateTime? _lastArrival;
-  DateTime? _lastAdcArrival;
-  ImuFrequencyAnalysis? _analysis;
-  ImuFrequencyAnalysis? _adcAnalysis;
-  ImuFrequencyAnalysis? _fusedAnalysis;
   String? _bandError;
-  bool _streamEnded = false;
   DateTime _now() => widget.clock?.call() ?? DateTime.now();
 
   @override
   void initState() {
     super.initState();
-    _listen();
-    _listenAdc();
+    _listen(_main, widget.samples);
+    _listenAdc(_main, widget.adcSamples);
+    if (widget.peer case final peer?) {
+      _listen(_peer, peer.samples);
+      _listenAdc(_peer, peer.adcSamples);
+    }
     _timer = Timer.periodic(
         const Duration(seconds: 1), (_) => _update(recordHistory: true));
   }
@@ -127,129 +174,164 @@ class _ImuAnalysisPageState extends State<ImuAnalysisPage> {
   @override
   void didUpdateWidget(covariant ImuAnalysisPage oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.samples != widget.samples) {
-      _subscription?.cancel();
-      _reset();
-      _listen();
-    }
-    if (oldWidget.adcSamples != widget.adcSamples) {
-      _adcSubscription?.cancel();
-      _clearAdc();
-      _listenAdc();
+    _replaceStreams(_main, oldWidget.samples, widget.samples,
+        oldWidget.adcSamples, widget.adcSamples);
+    if (oldWidget.peer != null || widget.peer != null) {
+      _replaceStreams(_peer, oldWidget.peer?.samples, widget.peer?.samples,
+          oldWidget.peer?.adcSamples, widget.peer?.adcSamples);
     }
   }
 
-  void _listenAdc() {
-    _adcSubscription = widget.adcSamples?.listen((point) {
+  void _replaceStreams(
+    _GloveAnalysis glove,
+    Stream<RawImuHistoryPoint?>? oldRaw,
+    Stream<RawImuHistoryPoint?>? raw,
+    Stream<AdcHistoryPoint?>? oldAdc,
+    Stream<AdcHistoryPoint?>? adc,
+  ) {
+    if (oldRaw != raw) {
+      glove.rawSubscription?.cancel();
+      _reset(glove);
+      _listen(glove, raw);
+    }
+    if (oldAdc != adc) {
+      glove.adcSubscription?.cancel();
+      _clearAdc(glove);
+      _listenAdc(glove, adc);
+    }
+  }
+
+  void _listenAdc(_GloveAnalysis glove, Stream<AdcHistoryPoint?>? samples) {
+    glove.adcSubscription = samples?.listen((point) {
       if (!mounted) return;
       if (point == null) {
-        setState(_clearAdc);
+        setState(() => _clearAdc(glove));
         return;
       }
-      _adcSeen = true;
-      _lastAdcArrival = _now();
-      _adcPoints.addLast(point);
+      glove.adcSeen = true;
+      glove.lastAdcArrival = _now();
+      glove.adcPoints.addLast(point);
       final cutoff = point.receivedAt.subtract(_retention);
-      while (_adcPoints.length > _maxSamples ||
-          _adcPoints.first.receivedAt.isBefore(cutoff)) {
-        _adcPoints.removeFirst();
+      while (glove.adcPoints.length > _maxSamples ||
+          glove.adcPoints.first.receivedAt.isBefore(cutoff)) {
+        glove.adcPoints.removeFirst();
       }
       // Keep the map responsive to taps without rerunning frequency analysis
       // or rebuilding the rest of the page for each row of a BLE batch.
-      _heatMapTimer ??= Timer(const Duration(milliseconds: 50), () {
-        _heatMapTimer = null;
+      glove.heatMapTimer ??= Timer(const Duration(milliseconds: 50), () {
+        glove.heatMapTimer = null;
         if (mounted &&
-            _adcPoints.isNotEmpty &&
-            _fresh(_lastAdcArrival, _now())) {
-          _heatMapSample.value = _adcPoints.last.sample;
+            glove.adcPoints.isNotEmpty &&
+            _fresh(glove.lastAdcArrival, _now())) {
+          glove.heatMapSample.value = glove.adcPoints.last.sample;
         }
       });
-    }, onDone: _adcEnded, onError: (Object _) => _adcEnded());
+    }, onDone: () => _adcEnded(glove), onError: (Object _) => _adcEnded(glove));
   }
 
-  void _adcEnded() {
-    if (mounted) setState(_clearAdc);
+  void _adcEnded(_GloveAnalysis glove) {
+    if (mounted) setState(() => _clearAdc(glove));
   }
 
-  void _clearAdc() {
-    _heatMapTimer?.cancel();
-    _heatMapTimer = null;
-    _heatMapSample.value = null;
-    _adcPoints.clear();
-    _lastAdcArrival = null;
-    _adcAnalysis = null;
-    _fusedAnalysis = null;
-    _adcEpoch++;
+  void _clearAdc(_GloveAnalysis glove) {
+    glove.heatMapTimer?.cancel();
+    glove.heatMapTimer = null;
+    glove.heatMapSample.value = null;
+    glove.adcPoints.clear();
+    glove.lastAdcArrival = null;
+    glove.adcAnalysis = null;
+    glove.fusedAnalysis = null;
+    glove.adcEpoch++;
   }
 
-  void _listen() {
-    _subscription = widget.samples.listen((point) {
+  void _listen(_GloveAnalysis glove, Stream<RawImuHistoryPoint?>? samples) {
+    glove.rawSubscription = samples?.listen((point) {
       if (!mounted) return;
       if (point == null) {
-        setState(_reset);
+        setState(() => _reset(glove));
         return;
       }
-      _streamEnded = false;
-      _lastArrival = _now();
-      _points.add(point);
+      glove.streamEnded = false;
+      glove.lastArrival = _now();
+      glove.points.add(point);
       final cutoff = point.receivedAt.subtract(_retention);
-      _points.removeWhere((p) => p.receivedAt.isBefore(cutoff));
-      if (_points.length > _maxSamples) {
-        _points.removeRange(0, _points.length - _maxSamples);
+      glove.points.removeWhere((p) => p.receivedAt.isBefore(cutoff));
+      if (glove.points.length > _maxSamples) {
+        glove.points.removeRange(0, glove.points.length - _maxSamples);
       }
     }, onDone: () {
       if (mounted) {
         setState(() {
-          _reset();
-          _streamEnded = true;
+          _reset(glove);
+          glove.streamEnded = true;
         });
       }
     }, onError: (Object error) {
       if (mounted) {
         setState(() {
-          _reset();
-          _streamEnded = true;
+          _reset(glove);
+          glove.streamEnded = true;
         });
       }
     });
   }
 
-  void _reset() {
-    if (_recording) {
-      _appendGap('Connection ended.');
-      _recordingTimer?.cancel();
-      _recording = false;
+  void _reset(_GloveAnalysis glove) {
+    if (_recording && _activeRecordingSlots.contains(glove.slot)) {
+      // A missing peer must not interrupt recording from the other glove.
+      if (glove.lastArrival != null || glove.lastAdcArrival != null) {
+        _appendGap(glove, 'Connection ended.');
+      }
+      final now = _now();
+      final otherGloveIsRecording = _gloves.any((other) =>
+          other != glove &&
+          _activeRecordingSlots.contains(other.slot) &&
+          _hasFreshData(other, now));
+      if (!otherGloveIsRecording) {
+        _recordingTimer?.cancel();
+        _recording = false;
+      }
     }
-    _points.clear();
-    _clearAdc();
-    _adcSeen = false;
-    _frequencyHistory.clear();
-    _lastLoggedSample = null;
-    _lastLoggedAdc = null;
-    _gapLogged = false;
-    _lastArrival = null;
-    _analysis = null;
-    _streamEnded = false;
+    glove.points.clear();
+    _clearAdc(glove);
+    glove.adcSeen = false;
+    glove.history.clear();
+    glove.lastLoggedSample = null;
+    glove.lastLoggedAdc = null;
+    glove.gapLogged = false;
+    glove.lastArrival = null;
+    glove.analysis = null;
+    glove.streamEnded = false;
   }
 
   void _update({bool recordHistory = false}) {
     if (!mounted) return;
     final now = _now();
-    final imuFresh = _fresh(_lastArrival, now);
-    final adcFresh = _fresh(_lastAdcArrival, now);
-    if (!imuFresh) _points.clear();
-    if (!adcFresh && _adcPoints.isNotEmpty) {
-      _adcPoints.clear();
-      _heatMapSample.value = null;
-      _adcEpoch++;
+    setState(() {
+      for (final glove in _gloves) {
+        _updateGlove(glove, now, recordHistory: recordHistory);
+      }
+    });
+  }
+
+  void _updateGlove(_GloveAnalysis glove, DateTime now,
+      {required bool recordHistory}) {
+    final imuFresh = _fresh(glove.lastArrival, now);
+    final adcFresh = _fresh(glove.lastAdcArrival, now);
+    if (!imuFresh) glove.points.clear();
+    if (!adcFresh && glove.adcPoints.isNotEmpty) {
+      glove.adcPoints.clear();
+      glove.heatMapSample.value = null;
+      glove.adcEpoch++;
     }
-    final latestImu = imuFresh && _points.isNotEmpty ? _points.last : null;
+    final latestImu =
+        imuFresh && glove.points.isNotEmpty ? glove.points.last : null;
     final latestAdc =
-        adcFresh && _adcPoints.isNotEmpty ? _adcPoints.last : null;
+        adcFresh && glove.adcPoints.isNotEmpty ? glove.adcPoints.last : null;
     final analysis = latestImu == null
         ? null
         : ImuFrequencyAnalyzer.analyze(
-            _points,
+            glove.points,
             bands: _settings._bands,
             sensor: _settings._sensor,
             percussionBandIndex: 0,
@@ -257,77 +339,83 @@ class _ImuAnalysisPageState extends State<ImuAnalysisPage> {
     final adcResults = latestAdc == null
         ? null
         : AdcFrequencyAnalyzer.analyze(
-            _adcPoints.toList(growable: false), _points,
+            glove.adcPoints.toList(growable: false), glove.points,
             bands: _settings._bands,
             sensor: _settings._sensor,
-            channel: _settings._adcChannel,
-            highThreshold: _adcHighThreshold);
-    setState(() {
-      _analysis = analysis;
-      _adcAnalysis = adcResults?.adc;
-      _fusedAnalysis = adcResults?.fused;
-      if (recordHistory &&
-          (!identical(_lastLoggedSample, latestImu) ||
-              !identical(_lastLoggedAdc, latestAdc))) {
-        final rawStopped = _lastLoggedSample != null && latestImu == null;
-        _lastLoggedSample = latestImu;
-        _lastLoggedAdc = latestAdc;
-        _gapLogged = false;
-        if (latestImu == null && latestAdc == null) {
-          _appendGap(
-              rawStopped ? 'Raw IMU data stopped.' : 'ADC data stopped.');
-        } else {
-          _appendFrequency(FrequencyHistoryPoint(
-            timestamp: now,
-            sensor: _settings._sensor,
-            analysis: analysis ??
-                _unavailable(_settings._bands, 'Raw IMU data unavailable.'),
-            adc: _adcSeen
-                ? _adcAnalysis ??
-                    _unavailable(
-                        [_settings._bands.first], 'ADC data unavailable.')
-                : null,
-            fused: _adcSeen
-                ? _fusedAnalysis ??
-                    _unavailable(_settings._bands, 'ADC data unavailable.')
-                : null,
-            adcChannel: _settings._adcChannel,
-            adcEpoch: _adcEpoch,
-            adcHighThreshold: _adcHighThreshold,
-          ));
-        }
+            channel: glove.adcChannel,
+            highThreshold: glove.adcHighThreshold);
+    glove.analysis = analysis;
+    glove.adcAnalysis = adcResults?.adc;
+    glove.fusedAnalysis = adcResults?.fused;
+    if (recordHistory &&
+        (!identical(glove.lastLoggedSample, latestImu) ||
+            !identical(glove.lastLoggedAdc, latestAdc))) {
+      final rawStopped = glove.lastLoggedSample != null && latestImu == null;
+      glove.lastLoggedSample = latestImu;
+      glove.lastLoggedAdc = latestAdc;
+      glove.gapLogged = false;
+      if (latestImu == null && latestAdc == null) {
+        _appendGap(
+            glove, rawStopped ? 'Raw IMU data stopped.' : 'ADC data stopped.');
+      } else {
+        _appendFrequency(
+            glove,
+            FrequencyHistoryPoint(
+              timestamp: now,
+              sensor: _settings._sensor,
+              analysis: analysis ??
+                  _unavailable(_settings._bands, 'Raw IMU data unavailable.'),
+              adc: glove.adcSeen
+                  ? glove.adcAnalysis ??
+                      _unavailable(
+                          [_settings._bands.first], 'ADC data unavailable.')
+                  : null,
+              fused: glove.adcSeen
+                  ? glove.fusedAnalysis ??
+                      _unavailable(_settings._bands, 'ADC data unavailable.')
+                  : null,
+              adcChannel: glove.adcChannel,
+              adcEpoch: glove.adcEpoch,
+              adcHighThreshold: glove.adcHighThreshold,
+            ));
       }
-      _frequencyHistory.prune(now);
-    });
+    }
+    glove.history.prune(now);
   }
 
   bool _fresh(DateTime? arrival, DateTime now) =>
       arrival != null && now.difference(arrival) < _staleAfter;
 
-  void _appendFrequency(FrequencyHistoryPoint point) {
+  void _appendFrequency(_GloveAnalysis glove, FrequencyHistoryPoint point) {
     // A wall-clock correction starts a new display segment instead of
     // connecting estimates whose timestamps went backwards.
-    if (_frequencyHistory.points.isNotEmpty &&
-        point.timestamp.isBefore(_frequencyHistory.points.last.timestamp)) {
-      _frequencyHistory.clear();
+    if (glove.history.points.isNotEmpty &&
+        point.timestamp.isBefore(glove.history.points.last.timestamp)) {
+      glove.history.clear();
     }
-    _frequencyHistory.add(point);
-    if (_recording) _recordedFrequency.add(point);
+    glove.history.add(point);
+    if (_recording && _activeRecordingSlots.contains(glove.slot)) {
+      (_recordedFrequency[glove.slot] ??= []).add(point);
+    }
   }
 
-  void _appendGap(String reason) {
-    if (_gapLogged) return;
-    _gapLogged = true;
-    _appendFrequency(FrequencyHistoryPoint(
-      timestamp: _now(),
-      sensor: _settings._sensor,
-      analysis: _unavailable(_settings._bands, reason),
-      adc: _adcSeen ? _unavailable([_settings._bands.first], reason) : null,
-      fused: _adcSeen ? _unavailable(_settings._bands, reason) : null,
-      adcChannel: _settings._adcChannel,
-      adcEpoch: _adcEpoch,
-      adcHighThreshold: _adcHighThreshold,
-    ));
+  void _appendGap(_GloveAnalysis glove, String reason) {
+    if (glove.gapLogged) return;
+    glove.gapLogged = true;
+    _appendFrequency(
+        glove,
+        FrequencyHistoryPoint(
+          timestamp: _now(),
+          sensor: _settings._sensor,
+          analysis: _unavailable(_settings._bands, reason),
+          adc: glove.adcSeen
+              ? _unavailable([_settings._bands.first], reason)
+              : null,
+          fused: glove.adcSeen ? _unavailable(_settings._bands, reason) : null,
+          adcChannel: glove.adcChannel,
+          adcEpoch: glove.adcEpoch,
+          adcHighThreshold: glove.adcHighThreshold,
+        ));
   }
 
   ImuFrequencyAnalysis _unavailable(List<FrequencyBand> bands, String reason) =>
@@ -361,9 +449,10 @@ class _ImuAnalysisPageState extends State<ImuAnalysisPage> {
         FrequencyBand('Percussion band', values[0]!, values[1]!),
         FrequencyBand('Vibration band', values[2]!, values[3]!),
       ];
-      _analysis = null;
-      _lastLoggedSample = null;
-      _lastLoggedAdc = null;
+      for (final glove in _gloves) {
+        glove.lastLoggedSample = null;
+        glove.lastLoggedAdc = null;
+      }
     });
     _update();
   }
@@ -373,6 +462,7 @@ class _ImuAnalysisPageState extends State<ImuAnalysisPage> {
     _recordingTimer?.cancel();
     setState(() {
       _recordedFrequency.clear();
+      _activeRecordingSlots = {for (final glove in _selectedGloves) glove.slot};
       _recordingStartedAt = _now();
       _recording = true;
     });
@@ -394,29 +484,39 @@ class _ImuAnalysisPageState extends State<ImuAnalysisPage> {
       return;
     }
     await _saveFrequencyCsv(
-        List.of(_recordedFrequency),
-        _recordingStartedAt ?? _recordedFrequency.first.timestamp,
-        'imu_frequency');
+        _recordedFrequency, _recordingStartedAt!, 'imu_frequency');
   }
+
+  Iterable<_GloveAnalysis> get _selectedGloves => _gloves.where((glove) =>
+      widget.peer == null || _settings._recordingSlots.contains(glove.slot));
 
   Future<void> _saveBuffer() async {
-    _frequencyHistory.prune(_now());
-    final points = List<FrequencyHistoryPoint>.of(_frequencyHistory.points);
+    final now = _now();
+    final points = <int, List<FrequencyHistoryPoint>>{};
+    for (final glove in _selectedGloves) {
+      glove.history.prune(now);
+      if (glove.history.points.isNotEmpty) {
+        points[glove.slot] = List.of(glove.history.points);
+      }
+    }
     if (points.isEmpty) return;
-    await _saveFrequencyCsv(
-        points, points.first.timestamp, 'imu_frequency_buffer');
+    final startedAt = points.values
+        .map((rows) => rows.first.timestamp)
+        .reduce((a, b) => a.isBefore(b) ? a : b);
+    await _saveFrequencyCsv(points, startedAt, 'imu_frequency_buffer');
   }
 
-  Future<void> _saveFrequencyCsv(List<FrequencyHistoryPoint> points,
+  Future<void> _saveFrequencyCsv(Map<int, List<FrequencyHistoryPoint>> points,
       DateTime startedAt, String prefix) async {
     if (_saving) return;
     setState(() => _saving = true);
-    final csv = frequencyRecordingCsv(
-      points,
-      startedAt: startedAt,
-      gloveSlot: widget.gloveSlot,
-      deviceId: widget.deviceId,
-    );
+    final csv = widget.peer == null
+        ? frequencyRecordingCsv(points[_main.slot] ?? [],
+            startedAt: startedAt,
+            gloveSlot: widget.gloveSlot,
+            deviceId: widget.deviceId)
+        : frequencyRecordingCsvForGloves(points,
+            startedAt: startedAt, deviceId: widget.deviceId);
     try {
       final save = widget.saveCsv;
       if (save != null) {
@@ -499,11 +599,9 @@ class _ImuAnalysisPageState extends State<ImuAnalysisPage> {
   @override
   void dispose() {
     _timer?.cancel();
-    _heatMapTimer?.cancel();
     _recordingTimer?.cancel();
-    _subscription?.cancel();
-    _adcSubscription?.cancel();
-    _heatMapSample.dispose();
+    _main.dispose();
+    _peer.dispose();
     _lowerMin.dispose();
     _lowerMax.dispose();
     _upperMin.dispose();
@@ -523,12 +621,13 @@ class _ImuAnalysisPageState extends State<ImuAnalysisPage> {
         ),
       );
 
-  Widget _liveSignal({
+  Widget _liveSignal(
+    _GloveAnalysis glove, {
     required bool hasArrival,
     required bool stale,
     required ImuFrequencyAnalysis? analysis,
   }) {
-    final status = switch ((_streamEnded, hasArrival, stale, analysis)) {
+    final status = switch ((glove.streamEnded, hasArrival, stale, analysis)) {
       (true, _, _, _) => 'Stream ended. Reconnect the glove to continue.',
       (_, false, _, _) => 'Waiting for raw IMU data from this glove.',
       (_, _, true, _) => 'Raw IMU data stopped. Waiting for fresh samples.',
@@ -543,7 +642,8 @@ class _ImuAnalysisPageState extends State<ImuAnalysisPage> {
         : '${(analysis.duration.inMilliseconds / 1000).toStringAsFixed(1)} s · ${analysis.sampleCount} samples';
     final largeText = MediaQuery.textScalerOf(context).scale(14) >= 21;
     return _AnalysisSection(
-      title: 'Live signal',
+      title:
+          widget.peer == null ? 'Live signal' : '${_gloveLabel(glove)} signal',
       children: [
         Semantics(
           container: true,
@@ -569,142 +669,225 @@ class _ImuAnalysisPageState extends State<ImuAnalysisPage> {
     );
   }
 
-  Widget _frequencyResults(ImuFrequencyAnalysis? analysis,
-      {required bool adcFresh}) {
-    final showAdc = widget.adcSamples != null;
-    final adc = adcFresh ? _adcAnalysis : null;
-    final fused = adcFresh ? _fusedAnalysis : null;
-    final primaryReadouts = _ControlGrid(
-      minWidth: showAdc ? 188 : 254,
-      maxColumns: showAdc ? 3 : 2,
-      children: [
-        for (var i = 0; i < _settings._bands.length; i++)
-          _frequencyResult(
-            i == 0 ? FrequencySeries.percussion : FrequencySeries.vibration,
-            analysis,
-            key: 'frequency-result-$i',
+  String _gloveLabel(_GloveAnalysis glove) =>
+      glove.slot == 0 ? 'Main glove' : 'Second glove';
+
+  bool _hasAdc(_GloveAnalysis glove) =>
+      (identical(glove, _main) ? widget.adcSamples : widget.peer?.adcSamples) !=
+      null;
+
+  bool _hasFreshData(_GloveAnalysis glove, DateTime now) =>
+      _fresh(glove.lastArrival, now) || _fresh(glove.lastAdcArrival, now);
+
+  Widget _gloveHeading(String label) => Semantics(
+        header: true,
+        child: Text(label, style: Theme.of(context).textTheme.titleMedium),
+      );
+
+  Widget _heatMaps() => _AnalysisSection(
+        title: 'Glove heat maps',
+        children: [
+          if (widget.peer != null)
+            SwitchListTile(
+              contentPadding: EdgeInsets.zero,
+              title: const Text('Swap glove hands'),
+              value: _settings._swapGloveHands,
+              onChanged: (swap) =>
+                  setState(() => _settings._swapGloveHands = swap),
+            ),
+          _ControlGrid(
+            minWidth: 275,
+            maxColumns: 2,
+            children: [for (final glove in _gloves) _heatMap(glove)],
           ),
-        if (showAdc)
-          _frequencyResult(FrequencySeries.adcPercussion, adc,
-              waiting: 'Waiting for ADC samples.'),
-      ],
-    );
-    final fusedReadouts = showAdc
-        ? Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Semantics(
-                header: true,
-                child: Text('Fused ADC + IMU',
-                    style: Theme.of(context).textTheme.titleMedium),
-              ),
-              const SizedBox(height: 8),
-              SizedBox(width: 230, child: _adcChannelSelect()),
-              if (!adcFresh) ...[
-                const SizedBox(height: 8),
-                const Text(
-                    'Enable Auxiliary sensor in BLE subscriptions to receive ADC data.'),
-              ],
-              const SizedBox(height: 12),
-              _ControlGrid(
-                minWidth: 254,
-                maxColumns: 2,
-                children: [
-                  for (final series in [
-                    FrequencySeries.fusedPercussion,
-                    FrequencySeries.fusedVibration
-                  ])
-                    _frequencyResult(series, fused,
-                        waiting: 'Waiting for both ADC and IMU samples.'),
-                ],
-              ),
-              const SizedBox(height: 8),
-              OutlinedButton(
-                onPressed: _selectVibrationGate,
-                child: Text(_adcHighThreshold == null
-                    ? 'Vibration gate: Automatic'
-                    : 'Vibration gate: ≥ $_adcHighThreshold counts'),
-              ),
-            ],
-          )
-        : const SizedBox.shrink();
-    return _AnalysisSection(
-      title: 'Frequency estimates',
+        ],
+      );
+
+  Widget _heatMap(_GloveAnalysis glove) {
+    final isHost = glove.slot == 0;
+    final hand =
+        isHost != _settings._swapGloveHands ? GloveHand.right : GloveHand.left;
+    final role = isHost ? 'Host' : 'Slave';
+    final side = hand == GloveHand.right ? 'Right hand' : 'Left hand';
+    final label = '$role glove · $side';
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        const Text(
-            'A peak may reflect noise or a harmonic, rather than the movement frequency. Weak real signals may be suppressed. Verify against a reference measurement.'),
-        const SizedBox(height: 12),
-        if (!showAdc)
-          primaryReadouts
-        else
-          LayoutBuilder(builder: (context, constraints) {
-            const gap = 16.0;
-            final scale = MediaQuery.textScalerOf(context).scale(14) / 14;
-            final heatMap = ValueListenableBuilder<AdcSample?>(
-              valueListenable: _heatMapSample,
-              builder: (_, sample, __) => AdcGloveHeatMap(sample: sample),
-            );
-            if (constraints.maxWidth >= 720 * scale + gap) {
-              return Row(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        primaryReadouts,
-                        const SizedBox(height: gap),
-                        fusedReadouts,
-                      ],
-                    ),
-                  ),
-                  const SizedBox(width: gap),
-                  SizedBox(width: constraints.maxWidth * 0.34, child: heatMap),
-                ],
-              );
-            }
-            return Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                primaryReadouts,
-                const SizedBox(height: gap),
-                heatMap,
-                const SizedBox(height: gap),
-                fusedReadouts,
-              ],
-            );
-          }),
+        if (widget.peer != null) ...[
+          _gloveHeading(label),
+          const SizedBox(height: 8),
+        ],
+        ValueListenableBuilder<AdcSample?>(
+          valueListenable: glove.heatMapSample,
+          builder: (_, sample, __) => Semantics(
+            container: true,
+            explicitChildNodes: true,
+            label: '$label heat map',
+            child: AdcGloveHeatMap(sample: sample, hand: hand),
+          ),
+        ),
       ],
     );
   }
 
-  Widget _adcChannelSelect() {
-    final activeCount =
-        _adcPoints.isEmpty ? 8 : _adcPoints.last.sample.activeChannelCount;
+  Widget _frequencyResults(DateTime now) => _AnalysisSection(
+        title: 'Frequency estimates',
+        children: [
+          if (widget.peer != null) ...[
+            Semantics(
+              header: true,
+              child: Text('Combined percussion',
+                  style: Theme.of(context).textTheme.titleMedium),
+            ),
+            const Text(
+                'Sum of the two glove rates. Both estimates must be available.'),
+            const SizedBox(height: 8),
+            _ControlGrid(
+              minWidth: 190,
+              maxColumns: 2,
+              children: [
+                _combinedPercussion(now, fused: false),
+                _combinedPercussion(now, fused: true),
+              ],
+            ),
+            const SizedBox(height: 16),
+          ],
+          const Text(
+              'A peak may reflect noise or a harmonic. Verify against a reference measurement.'),
+          const SizedBox(height: 12),
+          _ControlGrid(
+            minWidth: 275,
+            maxColumns: _gloves.length,
+            children: [for (final glove in _gloves) _gloveReadouts(glove, now)],
+          ),
+        ],
+      );
+
+  Widget _combinedPercussion(DateTime now, {required bool fused}) {
+    double? rate(_GloveAnalysis glove) {
+      if (!_fresh(glove.lastAdcArrival, now) ||
+          (fused && !_fresh(glove.lastArrival, now))) {
+        return null;
+      }
+      final analysis = fused ? glove.fusedAnalysis : glove.adcAnalysis;
+      if (analysis == null || analysis.bands.isEmpty) return null;
+      return analysis.bands.first.peakHz;
+    }
+
+    final mainRate = rate(_main);
+    final peerRate = rate(_peer);
+    final label =
+        fused ? 'Combined fused percussion' : 'Combined ADC percussion';
+    return _readoutCard(
+      ValueKey(label),
+      label,
+      titleLines: 2,
+      detail: 'Main glove + Second glove',
+      peak: mainRate == null || peerRate == null ? null : mainRate + peerRate,
+      explanation: mainRate == null || peerRate == null
+          ? 'Waiting for valid estimates from both gloves.'
+          : 'Sum of glove cadences',
+    );
+  }
+
+  Widget _gloveReadouts(_GloveAnalysis glove, DateTime now) {
+    final showAdc = _hasAdc(glove);
+    final adcFresh = _fresh(glove.lastAdcArrival, now);
+    final imu = _fresh(glove.lastArrival, now) ? glove.analysis : null;
+    final adc = adcFresh ? glove.adcAnalysis : null;
+    final fused = imu != null && adcFresh ? glove.fusedAnalysis : null;
+    String key(String key) => identical(glove, _main) ? key : '$key-peer';
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        if (widget.peer != null) ...[
+          _gloveHeading(_gloveLabel(glove)),
+          const SizedBox(height: 8),
+        ],
+        _ControlGrid(
+          minWidth: showAdc ? 188 : 254,
+          maxColumns: showAdc ? 3 : 2,
+          children: [
+            _frequencyResult(FrequencySeries.percussion, imu,
+                key: key('frequency-result-0')),
+            _frequencyResult(FrequencySeries.vibration, imu,
+                key: key('frequency-result-1')),
+            if (showAdc)
+              _frequencyResult(FrequencySeries.adcPercussion, adc,
+                  key: key('frequency-result-adcPercussion'),
+                  waiting: 'Waiting for ADC samples.'),
+          ],
+        ),
+        if (showAdc) ...[
+          const SizedBox(height: 16),
+          SizedBox(width: 230, child: _adcChannelSelect(glove)),
+          const SizedBox(height: 12),
+          _ControlGrid(
+            minWidth: 215,
+            maxColumns: 2,
+            children: [
+              for (final series in [
+                FrequencySeries.fusedPercussion,
+                FrequencySeries.fusedVibration
+              ])
+                _frequencyResult(series, fused,
+                    key: key('frequency-result-${series.name}'),
+                    waiting: 'Waiting for both ADC and IMU samples.'),
+            ],
+          ),
+          const SizedBox(height: 8),
+          _vibrationGateButton(glove),
+        ],
+      ],
+    );
+  }
+
+  Widget _vibrationGateButton(_GloveAnalysis glove) {
+    final label = switch (glove.adcHighThreshold) {
+      final threshold? => 'Vibration gate: ≥ $threshold counts',
+      null => 'Vibration gate: Automatic',
+    };
+    return OutlinedButton(
+      onPressed: () => _selectVibrationGate(glove),
+      child: Text(
+        label,
+        semanticsLabel:
+            widget.peer == null ? label : '${_gloveLabel(glove)}. $label',
+      ),
+    );
+  }
+
+  Widget _adcChannelSelect(_GloveAnalysis glove) {
+    final activeCount = glove.activeChannels;
     return _OptionSelect(
-      label: 'ADC analysis channel',
-      value: _settings._adcChannel,
+      label: identical(glove, _main)
+          ? 'ADC analysis channel'
+          : 'Second glove ADC channel',
+      value: glove.settings._adcChannel,
       options: {for (var i = 0; i < 8; i++) i: 'Channel ${i + 1}'},
       disabledValues: {for (var i = activeCount; i < 8; i++) i},
       onChanged: (channel) {
-        if (channel == null || channel == _settings._adcChannel) return;
-        _settings._adcChannel = channel;
-        _lastLoggedAdc = null;
+        if (channel == null || channel == glove.settings._adcChannel) return;
+        glove.settings._adcChannel = channel;
+        glove.lastLoggedAdc = null;
         _update();
       },
     );
   }
 
-  Future<void> _selectVibrationGate() async {
-    final channel = _settings._adcChannel;
-    var input = _adcHighThreshold?.toString() ?? '';
+  Future<void> _selectVibrationGate(_GloveAnalysis glove) async {
+    final channel = glove.settings._adcChannel;
+    var input = glove.adcHighThreshold?.toString() ?? '';
     String? error;
     final result = await showDialog<({int? threshold})>(
       context: context,
       builder: (context) => StatefulBuilder(builder: (context, updateDialog) {
-        final latest = _adcPoints.isEmpty ? null : _adcPoints.last.sample;
+        final latest =
+            glove.adcPoints.isEmpty ? null : glove.adcPoints.last.sample;
         return AlertDialog(
-          title: Text('Vibration gate · Channel ${channel + 1}'),
+          title: Text(widget.peer == null
+              ? 'Vibration gate · Channel ${channel + 1}'
+              : '${_gloveLabel(glove)} vibration gate · Channel ${channel + 1}'),
           scrollable: true,
           content: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
@@ -751,37 +934,23 @@ class _ImuAnalysisPageState extends State<ImuAnalysisPage> {
     );
     if (!mounted ||
         result == null ||
-        result.threshold == _settings._adcHighThresholds[channel]) {
+        result.threshold == glove.adcHighThreshold) {
       return;
     }
-    if (result.threshold case final threshold?) {
-      _settings._adcHighThresholds[channel] = threshold;
-    } else {
-      _settings._adcHighThresholds.remove(channel);
-    }
-    _lastLoggedAdc = null;
+    glove.settings._adcHighThresholds[channel] = result.threshold;
+    glove.lastLoggedAdc = null;
     _update();
   }
 
   Widget _frequencyResult(
       FrequencySeries series, ImuFrequencyAnalysis? analysis,
       {String? key, String waiting = 'Waiting for reliable samples.'}) {
-    final theme = Theme.of(context);
-    final scheme = theme.colorScheme;
     final index = series.bandIndex;
     final result = analysis != null && index < analysis.bands.length
         ? analysis.bands[index]
         : null;
     final band = result?.band ?? _settings._bands[index];
     final peak = result?.peakHz;
-    final scaler = MediaQuery.textScalerOf(context);
-    final largeText = scaler.scale(14) >= 21;
-    final labelStyle = theme.textTheme.titleSmall!;
-    final detailStyle = theme.textTheme.bodySmall!;
-    final peakStyle = theme.textTheme.headlineMedium!.copyWith(
-      fontWeight: FontWeight.bold,
-      fontFeatures: const [FontFeature.tabularFigures()],
-    );
     final explanation = peak == null
         ? result?.unavailableReason ?? analysis?.error ?? waiting
         : switch (series) {
@@ -790,9 +959,30 @@ class _ImuAnalysisPageState extends State<ImuAnalysisPage> {
               'Typical tap cadence',
             _ => 'Candidate estimate',
           };
-    final range = '${band.minHz}–${band.maxHz} Hz';
+    return _readoutCard(
+        ValueKey(key ?? 'frequency-result-${series.name}'), series.label,
+        detail: '${band.minHz}–${band.maxHz} Hz',
+        peak: peak,
+        explanation: explanation);
+  }
+
+  Widget _readoutCard(Key key, String title,
+      {required String detail,
+      required double? peak,
+      required String explanation,
+      int titleLines = 1}) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final scaler = MediaQuery.textScalerOf(context);
+    final largeText = scaler.scale(14) >= 21;
+    final labelStyle = theme.textTheme.titleSmall!;
+    final detailStyle = theme.textTheme.bodySmall!;
+    final peakStyle = theme.textTheme.headlineMedium!.copyWith(
+      fontWeight: FontWeight.bold,
+      fontFeatures: const [FontFeature.tabularFigures()],
+    );
     return Container(
-      key: ValueKey(key ?? 'frequency-result-${series.name}'),
+      key: key,
       padding: const EdgeInsets.all(16),
       decoration: BoxDecoration(
         color: scheme.surfaceContainerHighest,
@@ -801,9 +991,9 @@ class _ImuAnalysisPageState extends State<ImuAnalysisPage> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          _ReadoutLine(series.label,
-              style: labelStyle, lines: largeText ? 2 : 1),
-          _ReadoutLine(range, style: detailStyle),
+          _ReadoutLine(title,
+              style: labelStyle, lines: largeText ? 2 : titleLines),
+          _ReadoutLine(detail, style: detailStyle),
           const SizedBox(height: 8),
           ExcludeSemantics(
             excluding: peak == null,
@@ -861,9 +1051,18 @@ class _ImuAnalysisPageState extends State<ImuAnalysisPage> {
     );
   }
 
-  Widget _historySection() {
+  Widget _historySection(DateTime now) {
     final scheme = Theme.of(context).colorScheme;
-    final history = _frequencyHistory.points;
+    final historyCount = _selectedGloves.fold<int>(
+        0, (total, glove) => total + glove.history.points.length);
+    final maximumHz = widget.peer == null
+        ? null
+        : sharedFrequencyHistoryMaximum(
+            _gloves.map((glove) => glove.history.points),
+            visiblePeriod: _settings._chartPeriod,
+            selected: _settings._selectedSeries,
+            now: now,
+          );
     return _AnalysisSection(
       title: 'Frequency history',
       children: [
@@ -878,7 +1077,7 @@ class _ImuAnalysisPageState extends State<ImuAnalysisPage> {
           runSpacing: 4,
           children: [
             for (final series in FrequencySeries.values)
-              if (widget.adcSamples != null ||
+              if (_gloves.any(_hasAdc) ||
                   series == FrequencySeries.percussion ||
                   series == FrequencySeries.vibration)
                 FilterChip(
@@ -925,7 +1124,7 @@ class _ImuAnalysisPageState extends State<ImuAnalysisPage> {
             ),
             _OptionSelect(
               label: 'History buffer',
-              value: _frequencyHistory.retention.inMinutes,
+              value: _settings._historyRetention.inMinutes,
               options: const {
                 1: '1 minute',
                 5: '5 minutes',
@@ -938,7 +1137,9 @@ class _ImuAnalysisPageState extends State<ImuAnalysisPage> {
                   final retention = Duration(minutes: minutes);
                   setState(() {
                     _settings._historyRetention = retention;
-                    _frequencyHistory.setRetention(retention, _now());
+                    for (final glove in _gloves) {
+                      glove.history.setRetention(retention, now);
+                    }
                   });
                 }
               },
@@ -946,21 +1147,64 @@ class _ImuAnalysisPageState extends State<ImuAnalysisPage> {
           ],
         ),
         const SizedBox(height: 12),
-        FrequencyHistoryChart(
-          history: history,
-          visiblePeriod: _settings._chartPeriod,
-          selected: _settings._selectedSeries,
-          now: _now(),
+        _ControlGrid(
+          minWidth: 300,
+          maxColumns: _gloves.length,
+          children: [
+            for (final glove in _gloves)
+              Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  if (widget.peer != null) ...[
+                    _gloveHeading(_gloveLabel(glove)),
+                    const SizedBox(height: 8),
+                  ],
+                  FrequencyHistoryChart(
+                    key: ValueKey('frequency-history-${glove.slot}'),
+                    history: glove.history.points,
+                    visiblePeriod: _settings._chartPeriod,
+                    selected: _settings._selectedSeries,
+                    now: now,
+                    maximumHz: maximumHz,
+                  ),
+                ],
+              ),
+          ],
         ),
+        if (widget.peer != null) ...[
+          const SizedBox(height: 12),
+          const Text('Include in recording and CSV export'),
+          Wrap(
+            spacing: 8,
+            runSpacing: 4,
+            children: [
+              for (final glove in _gloves)
+                FilterChip(
+                  label: Text(_gloveLabel(glove)),
+                  selected: _settings._recordingSlots.contains(glove.slot),
+                  onSelected: _recording || _saving
+                      ? null
+                      : (selected) => setState(() {
+                            if (selected) {
+                              _settings._recordingSlots.add(glove.slot);
+                            } else {
+                              _settings._recordingSlots.remove(glove.slot);
+                            }
+                          }),
+                ),
+            ],
+          ),
+        ],
         const SizedBox(height: 12),
         SizedBox(
           width: double.infinity,
           child: OutlinedButton.icon(
-            onPressed: history.isEmpty || _saving ? null : _saveBuffer,
+            onPressed:
+                historyCount == 0 || _saving || _recording ? null : _saveBuffer,
             icon: const Icon(Icons.download),
             label: FittedBox(
               fit: BoxFit.scaleDown,
-              child: Text('Save buffer CSV (${history.length} estimates)'),
+              child: Text('Save buffer CSV ($historyCount estimates)'),
             ),
           ),
         ),
@@ -1036,7 +1280,7 @@ class _ImuAnalysisPageState extends State<ImuAnalysisPage> {
         ),
         if (_recording) ...[
           const SizedBox(height: 8),
-          Text('Recording ${_recordedFrequency.length} estimates…'),
+          Text('Recording $_recordedCount estimates…'),
           Semantics(
             container: true,
             liveRegion: true,
@@ -1059,12 +1303,8 @@ class _ImuAnalysisPageState extends State<ImuAnalysisPage> {
 
   @override
   Widget build(BuildContext context) {
-    final arrival = _lastArrival;
     final deviceStatus = widget.deviceStatus;
     final now = _now();
-    final stale = arrival != null && !_fresh(arrival, now);
-    final adcFresh = _fresh(_lastAdcArrival, now);
-    final analysis = stale ? null : _analysis;
     final theme = Theme.of(context);
     final titleSize = theme.textTheme.titleLarge?.fontSize ?? 22;
     final scaledTitle = MediaQuery.textScalerOf(context).scale(titleSize);
@@ -1075,8 +1315,7 @@ class _ImuAnalysisPageState extends State<ImuAnalysisPage> {
       canPop: !_recording,
       child: Scaffold(
         appBar: AppBar(
-          title:
-              const Text('IMU frequency analysis', softWrap: true, maxLines: 2),
+          title: const AppBarVersionTitle(title: 'IMU frequency analysis'),
           toolbarHeight: toolbarHeight,
           bottom: deviceStatus == null
               ? null
@@ -1098,7 +1337,9 @@ class _ImuAnalysisPageState extends State<ImuAnalysisPage> {
                     container: true,
                     header: true,
                     child: Text(
-                        '${widget.gloveLabel ?? 'Single glove'} · live sensors',
+                        widget.peer == null
+                            ? '${widget.gloveLabel ?? 'Single glove'} · live sensors'
+                            : 'Glove analysis',
                         style: theme.textTheme.headlineSmall),
                   ),
                   const SizedBox(height: 8),
@@ -1122,8 +1363,9 @@ class _ImuAnalysisPageState extends State<ImuAnalysisPage> {
                             onSelected: (_) {
                               setState(() {
                                 _settings._sensor = choice.$1;
-                                _analysis = null;
-                                _lastLoggedSample = null;
+                                for (final glove in _gloves) {
+                                  glove.lastLoggedSample = null;
+                                }
                               });
                               _update();
                             },
@@ -1132,21 +1374,35 @@ class _ImuAnalysisPageState extends State<ImuAnalysisPage> {
                     ),
                   ),
                   const SizedBox(height: 12),
-                  _liveSignal(
-                      hasArrival: arrival != null,
-                      stale: stale,
-                      analysis: analysis),
+                  _ControlGrid(
+                    minWidth: 275,
+                    maxColumns: _gloves.length,
+                    children: [
+                      for (final glove in _gloves)
+                        _liveSignal(glove,
+                            hasArrival: glove.lastArrival != null,
+                            stale: glove.lastArrival != null &&
+                                !_fresh(glove.lastArrival, now),
+                            analysis: _fresh(glove.lastArrival, now)
+                                ? glove.analysis
+                                : null),
+                    ],
+                  ),
                   const SizedBox(height: 12),
-                  _frequencyResults(analysis, adcFresh: adcFresh),
+                  if (_gloves.any(_hasAdc)) ...[
+                    _heatMaps(),
+                    const SizedBox(height: 12),
+                  ],
+                  _frequencyResults(now),
                   const SizedBox(height: 12),
                   _bandSettings(),
                   const SizedBox(height: 12),
-                  _historySection(),
+                  _historySection(now),
                   const SizedBox(height: 12),
                   _recordingSection(
-                    canRecord: ((arrival != null && !stale && !_streamEnded) ||
-                            adcFresh) &&
-                        !_saving,
+                    canRecord: !_saving &&
+                        _selectedGloves
+                            .any((glove) => _hasFreshData(glove, now)),
                   ),
                 ],
               ),

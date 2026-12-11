@@ -45,6 +45,21 @@ enum FrequencySeries {
   }
 }
 
+/// Returns the padded upper bound across visible estimates in the selected
+/// series, or null when none of the histories has a visible estimate.
+double? sharedFrequencyHistoryMaximum(
+  Iterable<Iterable<FrequencyHistoryPoint>> histories, {
+  required Duration visiblePeriod,
+  required Set<FrequencySeries> selected,
+  required DateTime now,
+}) {
+  final start = now.subtract(visiblePeriod);
+  return _frequencyHistoryMaximum(
+    histories.expand((history) => _visiblePoints(history, start, now)),
+    selected,
+  );
+}
+
 /// A rolling plot of candidate peaks. Missing estimates remain visible as gaps.
 class FrequencyHistoryChart extends StatelessWidget {
   const FrequencyHistoryChart({
@@ -53,12 +68,16 @@ class FrequencyHistoryChart extends StatelessWidget {
     required this.visiblePeriod,
     required this.selected,
     this.now,
+    this.maximumHz,
   });
 
   final List<FrequencyHistoryPoint> history;
   final Duration visiblePeriod;
   final Set<FrequencySeries> selected;
   final DateTime? now;
+
+  /// A shared display upper bound. Null or invalid bounds use local scaling.
+  final double? maximumHz;
 
   @override
   Widget build(BuildContext context) {
@@ -67,9 +86,7 @@ class FrequencyHistoryChart extends StatelessWidget {
     }
     final end = now ?? DateTime.now();
     final start = end.subtract(visiblePeriod);
-    final points = history
-        .where((p) => !p.timestamp.isBefore(start) && !p.timestamp.isAfter(end))
-        .toList();
+    final points = _visiblePoints(history, start, end).toList();
     final segments = {
       for (final series in FrequencySeries.values)
         if (selected.contains(series))
@@ -79,18 +96,17 @@ class FrequencyHistoryChart extends StatelessWidget {
       return const _ChartMessage('Waiting for frequency estimates...');
     }
 
-    var maximum = 0.0;
+    final sharedMaximum = maximumHz;
+    final maximum =
+        sharedMaximum != null && sharedMaximum.isFinite && sharedMaximum > 0
+            ? sharedMaximum
+            : _frequencyHistoryMaximum(points, selected)!;
     final latest = <String>[];
     for (final entry in segments.entries) {
       final series = entry.key;
       if (entry.value.isEmpty) {
         latest.add('${series.label} has no estimate in this window.');
         continue;
-      }
-      for (final segment in entry.value) {
-        for (final point in segment) {
-          maximum = math.max(maximum, _value(point, series)!);
-        }
       }
       final point = entry.value.last.last;
       final peak = _value(point, series)!.toStringAsFixed(2);
@@ -103,7 +119,6 @@ class FrequencyHistoryChart extends StatelessWidget {
       latest.add(
           'The latest plotted peak for ${series.label} was $peak Hz, $when.');
     }
-    maximum = maximum <= 0 ? 1 : maximum * 1.1;
     final maximumLabel = '${maximum.toStringAsFixed(1)} Hz';
     final duration = visiblePeriod.inSeconds;
     final timeSpan = duration == 1 ? '1 second' : '$duration seconds';
@@ -187,6 +202,31 @@ class _ChartMessage extends StatelessWidget {
       child: Text(message, textAlign: TextAlign.center),
     );
   }
+}
+
+Iterable<FrequencyHistoryPoint> _visiblePoints(
+  Iterable<FrequencyHistoryPoint> history,
+  DateTime start,
+  DateTime end,
+) =>
+    history.where(
+        (p) => !p.timestamp.isBefore(start) && !p.timestamp.isAfter(end));
+
+double? _frequencyHistoryMaximum(
+  Iterable<FrequencyHistoryPoint> points,
+  Set<FrequencySeries> selected,
+) {
+  double? maximum;
+  for (final point in points) {
+    for (final series in selected) {
+      final value = _value(point, series);
+      if (value != null) {
+        maximum = math.max(maximum ?? 0, value);
+      }
+    }
+  }
+  if (maximum == null) return null;
+  return maximum <= 0 ? 1 : maximum * 1.1;
 }
 
 double? _value(FrequencyHistoryPoint point, FrequencySeries series) {

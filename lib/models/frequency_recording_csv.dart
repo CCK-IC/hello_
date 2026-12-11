@@ -1,3 +1,5 @@
+import 'package:collection/collection.dart';
+
 import 'frequency_history.dart';
 import 'imu_frequency_analysis.dart';
 
@@ -11,15 +13,51 @@ String frequencyRecordingCsv(
   required DateTime startedAt,
   int? gloveSlot,
   String? deviceId,
+}) =>
+    _frequencyRecordingCsv(
+      points.map((point) => (point: point, gloveSlot: gloveSlot)),
+      startedAt: startedAt,
+      deviceId: deviceId,
+      hasGloveIdentity: gloveSlot != null || deviceId != null,
+    );
+
+/// Serialize glove recordings against a shared start time. Points are ordered
+/// by timestamp, then by ascending glove slot. Ties within a slot retain input
+/// order. The device and slot columns are always included.
+String frequencyRecordingCsvForGloves(
+  Map<int, Iterable<FrequencyHistoryPoint>> pointsByGlove, {
+  required DateTime startedAt,
+  String? deviceId,
 }) {
-  final hasGloveIdentity = gloveSlot != null || deviceId != null;
+  final points = [
+    for (final MapEntry(key: slot, value: history) in pointsByGlove.entries)
+      for (final point in history) (point: point, gloveSlot: slot),
+  ];
+  mergeSort(points, compare: (a, b) {
+    final timeOrder = a.point.timestamp.compareTo(b.point.timestamp);
+    return timeOrder == 0 ? a.gloveSlot.compareTo(b.gloveSlot) : timeOrder;
+  });
+  return _frequencyRecordingCsv(
+    points,
+    startedAt: startedAt,
+    deviceId: deviceId,
+    hasGloveIdentity: true,
+  );
+}
+
+String _frequencyRecordingCsv(
+  Iterable<({FrequencyHistoryPoint point, int? gloveSlot})> points, {
+  required DateTime startedAt,
+  required String? deviceId,
+  required bool hasGloveIdentity,
+}) {
   final output = StringBuffer()
     ..writeln('estimate_time_utc,elapsed_ms,sensor,window_duration_ms,'
         'sample_count,sample_rate_hz,nyquist_hz,analysis_error,'
         'band,band_min_hz,band_max_hz,candidate_peak_hz,unavailable_reason'
         '${hasGloveIdentity ? ',device_id,glove_slot' : ''}');
 
-  for (final point in points) {
+  for (final (:point, :gloveSlot) in points) {
     final adcName = 'adc_ch_${point.adcChannel + 1}';
     final sources = <String, ImuFrequencyAnalysis>{
       point.sensor.name: point.analysis,
